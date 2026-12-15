@@ -1,6 +1,8 @@
+#include "system_dmabuf_memory.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <getopt.h>
 #include <limits.h>
 #include <arpa/inet.h>
@@ -10,32 +12,38 @@
 #include <sys/stat.h>
 #endif
 #include "perftest_parameters.h"
+#include "validation_common.h"
 #include "mlx5_devx.h"
 #include "raw_ethernet_resources.h"
 #include "host_memory.h"
 #include "mmap_memory.h"
 #include "cuda_memory.h"
+#include "supa_memory.h"
+#include "musa_memory.h"
 #include "rocm_memory.h"
 #include "neuron_memory.h"
 #include "hl_memory.h"
 #include "mlu_memory.h"
 #include "opencl_memory.h"
+#include "dm_memory.h"
 #include<math.h>
 #ifdef HAVE_RO
 #include <stdbool.h>
 #include <pci/pci.h>
 #endif
+#include "numa_loader.h"
 #define MAC_LEN (17)
 #define ETHERTYPE_LEN (6)
 #define MAC_ARR_LEN (6)
 #define HEX_BASE (16)
 #define DEFAULT_JSON_FILE_NAME "perftest_out.json"
 static const char *connStr[] = {"RC","UC","UD","RawEth","XRC","DC","SRD"};
-static const char *testsStr[] = {"Send","RDMA_Write","RDMA_Write_imm","RDMA_Read","Atomic"};
+static const char *testsStr[] = {"Send", "Send_imm", "RDMA_Write","RDMA_Write_imm","RDMA_Read","Atomic"};
 static const char *portStates[] = {"Nop","Down","Init","Armed","","Active Defer"};
 static const char *qp_state[] = {"OFF","ON"};
 static const char *exchange_state[] = {"Ethernet","rdma_cm"};
 static const char *atomicTypesStr[] = {"CMP_AND_SWAP","FETCH_AND_ADD"};
+const char *validationFillStr[] = {"none", "random", "serial", "pattern"};
 #ifdef HAVE_HNSDV
 static const char *congestStr[] = {"DCQCN","LDCP","HC3","DIP"};
 #endif
@@ -179,6 +187,88 @@ int parse_ip6_from_str(char *ip6, struct in6_addr *addr)
 }
 
 /******************************************************************************
+ * parse_cpu_list
+ *
+ * Description: Parse a CPU list string (e.g., "0-3,8,12-15") into a cpu_set_t.
+ *              Supports single values, comma-separated lists, and ranges.
+ *              No allocations - populates the cpu_set_t directly.
+ *
+ * Parameters:
+ *   cpu_str   - Input string like "0", "0,1,2", "0-3", or "0-3,8,12-15"
+ *   cpuset    - Output cpu_set_t to populate
+ *
+ * Return Value: SUCCESS, FAILURE.
+ ******************************************************************************/
+static int parse_cpu_list(const char *cpu_str, cpu_set_t *cpuset)
+{
+	long num_cpus = sysconf(_SC_NPROCESSORS_CONF);
+	if (num_cpus < 0) {
+		fprintf(stderr, " Failed to get number of CPUs\n");
+		return FAILURE;
+	}
+
+	CPU_ZERO(cpuset);
+	int count = 0;
+	const char *p = cpu_str;
+
+	while (*p) {
+		char *endptr;
+		long start = strtol(p, &endptr, 10);
+
+		if (endptr == p || start < 0) {
+			fprintf(stderr, " Invalid CPU number\n");
+			return FAILURE;
+		}
+
+		if (*endptr == '-') {
+			/* Range: start-end */
+			long end = strtol(endptr + 1, &endptr, 10);
+			if (end < 0) {
+				fprintf(stderr, " Invalid CPU range end\n");
+				return FAILURE;
+			}
+			if (start > end) {
+				fprintf(stderr, " Invalid CPU range: %ld-%ld (start > end)\n", start, end);
+				return FAILURE;
+			}
+			if (end >= num_cpus) {
+				fprintf(stderr, " CPU %ld out of range. System has %ld cores (0-%ld).\n",
+					end, num_cpus, num_cpus - 1);
+				return FAILURE;
+			}
+			for (long i = start; i <= end; i++) {
+				CPU_SET((int)i, cpuset);
+				count++;
+			}
+		} else {
+			/* Single CPU */
+			if (start >= num_cpus) {
+				fprintf(stderr, " CPU %ld out of range. System has %ld cores (0-%ld).\n",
+					start, num_cpus, num_cpus - 1);
+				return FAILURE;
+			}
+			CPU_SET((int)start, cpuset);
+			count++;
+		}
+
+		if (*endptr == ',')
+			endptr++;
+		else if (*endptr != '\0') {
+			fprintf(stderr, " Invalid character in CPU list: '%c'\n", *endptr);
+			return FAILURE;
+		}
+		p = endptr;
+	}
+
+	if (count == 0) {
+		fprintf(stderr, " Invalid CPU list format\n");
+		return FAILURE;
+	}
+
+	return SUCCESS;
+}
+
+/******************************************************************************
   check_valid_udp_port.
  ******************************************************************************/
 int check_if_valid_udp_port(int udp_port)
@@ -283,13 +373,16 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 	}
 
 	if (connection_type != RawEth) {
-		if (verb == SEND) {
+		if (verb == SEND || verb == SEND_IMM) {
 			printf("  -c, --connection=<RC/XRC/UC/UD/DC/SRD> ");
 			printf(" Connection type RC/XRC/UC/UD/DC/SRD (default RC) (SYMMETRIC)\n");
-		} else 	if (verb == WRITE || verb == WRITE_IMM) {
-			printf("  -c, --connection=<RC/XRC/UC/DC> ");
-			printf(" Connection type RC/XRC/UC/DC (default RC) (SYMMETRIC)\n");
-		} else if (verb == READ || verb == ATOMIC) {
+		} else if (verb == WRITE || verb == WRITE_IMM) {
+			printf("  -c, --connection=<RC/XRC/UC/DC/SRD> ");
+			printf(" Connection type RC/XRC/UC/DC/SRD (default RC) (SYMMETRIC)\n");
+		} else if (verb == READ) {
+			printf("  -c, --connection=<RC/XRC/DC/SRD> ");
+			printf(" Connection type RC/XRC/DC/SRD (default RC) (SYMMETRIC)\n");
+		} else if (verb == ATOMIC) {
 			printf("  -c, --connection=<RC/XRC/DC> ");
 			printf(" Connection type RC/XRC/DC (default RC) (SYMMETRIC)\n");
 		}
@@ -308,6 +401,9 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 		printf("	  --credentials_path path to the credentials file\n");
 		printf("	  --data_enc_key_app_path path to the data encryption key app\n");
 		#endif
+		#ifdef HAVE_SIG_OFFLOAD
+		printf("	  --sig_offload Enable T10-DIF signature offload (data integrity) feature\n");
+		#endif
 	}
 
 	if (tst == LAT) {
@@ -321,7 +417,7 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 	printf("  -D, --duration ");
 	printf(" Run test for a customized period of seconds. (SYMMETRIC)\n");
 
-	if (verb != WRITE && verb != WRITE_IMM && connection_type != RawEth) {
+	if (verb != WRITE && connection_type != RawEth) {
 		printf("  -e, --events ");
 		printf(" Sleep on CQ events (default poll)\n");
 
@@ -392,7 +488,7 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 
 	if (tst == BW) {
 		printf("  -N, --noPeak");
-		printf(" Cancel peak-bw calculation (default with peak up to iters=20000)\n");
+		printf(" Cancel peak-bw calculation (default with peak up to 10000000 messages in total)\n");
 	}
 
 	if (verb == READ || verb == ATOMIC) {
@@ -414,7 +510,7 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 		printf(" Generate Cqe only after <--cq-mod> completion\n");
 	}
 
-	if ((verb == SEND || verb == WRITE_IMM) && tst != FS_RATE) {
+	if (has_recv_comp(verb) && tst != FS_RATE) {
 		printf("  -r, --rx-depth=<dep> ");
 		printf(" Rx queue size (default %d).",DEF_RX_SEND);
 		printf(" If using srq, rx-depth controls max-wr size of the srq\n");
@@ -470,6 +566,38 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 	if (tst == BW) {
 		printf("  -y, --limit_msgrate=<value> ");
 		printf(" Set verifier limit for Msg Rate\n");
+
+		printf("      --disable_dynamic_polling ");
+		printf(" Disable dynamic CQE polling adaptation (default enabled)\n");
+
+		printf("      --data_validation[=async|sync] ");
+		printf(" Enable data validation. Defaults to async when no kind is given\n");
+		printf("                         ");
+		printf(" async: validate out of band, does not throttle the sender. Requires RC and ATOMIC\n");
+		printf("                         ");
+		printf("        support, and tx_depth must be same on both sides\n");
+		printf("                         ");
+		printf(" In DURATION mode, bytes_validated = duration/(duration-2*margin) * iters * size\n");
+		printf("                         ");
+		printf(" sync: validate inline on the receive path, works on any transport and device\n");
+		printf("                         ");
+		printf("       but throttles the sender. Send BW or write BW with immediate only\n");
+		printf("                         ");
+		printf("       Requires post_list == tx_depth and recv_post_list == rx_depth\n");
+		printf("      --data_validation_fill=<random|serial|pattern> ");
+		printf(" How sync data validation generates the payload. Random by default\n");
+		printf("                         ");
+		printf(" serial: sequential numeric series, see --data_start_value\n");
+		printf("                         ");
+		printf(" pattern: contents of the file given by --payload_file_path\n");
+		printf("      --data_start_value ");
+		printf(" Starting value for serial data validation. Set to 0 by default\n");
+		printf("      --dump_full_buffers ");
+		printf(" Dump the full buffers on a data validation failure, not only the\n");
+		printf("                         ");
+		printf(" mismatching DWORDs. A failure under -a can reach tens of megabytes\n");
+		printf("      --data_validation_debug ");
+		printf(" Enable verbose debug output for data validation\n");
 	}
 
 	if (connection_type != RawEth) {
@@ -492,10 +620,29 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 	printf("      --cqe_poll ");
 	printf(" Number of CQEs polled per iteration \n");
 
+	#ifdef HAVE_REG_MR_EX
+	printf("      --tph_mem=<memory_type> ");
+	printf(" Use TPH with 'persistent'/'pm' or 'volatile'/'vm' memory type\n");
+	printf("      --cpu_id=<cpu_core_id> ");
+	printf(" Specify the CPU core ID that should handle the request.\n");
+	printf("      --ph=<processing_hints> ");
+	printf(" Specify processing hints: 0=Bidirectional, 1=Requester, 2=Target(Completer), 3=Target with priority.\n");
+	#endif
+
 	#ifdef HAVE_HNSDV
 	printf("      --congest_type=<DCQCN, LDCP, HC3, DIP> ");
 	printf(" Use the hnsdv interface to set congestion control algorithm.\n");
 	#endif
+
+	if (connection_type != RawEth) {
+		printf("      --pin_cores=<cpu_list> ");
+		printf("Set CPU affinity. Accepts: single (0), list (0, 1, 2), range (0-3), or mixed (0-3,8,12-15).\n");
+
+		printf("      --numa_node=<numa_node_id> ");
+		printf("Specify the NUMA node ID that should run the test.\n");
+		printf("      --disable_numa ");
+		printf("Disable NUMA auto-detection and binding.\n");
+	}
 
 	if (tst != FS_RATE) {
 		printf("      --dlid ");
@@ -512,7 +659,7 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 		printf(" Force the link(s) to a specific type: IB or Ethernet.\n");
 	}
 
-	if (verb == SEND) {
+	if ((verb == SEND || verb == SEND_IMM) && !(connection_type == RawEth && tst == BW)) {
 		printf("      --use-srq ");
 		printf(" Use a Shared Receive Queue. --rx-depth controls max-wr size of the SRQ \n");
 	}
@@ -523,7 +670,7 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 	#endif
 
 	#ifdef HAVE_OOO_RECV_WRS
-	printf("      --no_ddp ");
+	printf("      --no_enhanced_reorder ");
 	printf(" Disable the receiver capability to consume out-of-order WRs. (SYMMETRIC)\n");
 	#endif
 
@@ -600,7 +747,9 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 
 		printf("      --reversed ");
 		printf(" Reverse traffic direction - Server send to client (SYMMETRIC)\n");
+	}
 
+	if (tst == BW || (tst == LAT && (verb == WRITE || verb == WRITE_IMM))) {
 		printf("      --run_infinitely ");
 		printf(" Run test forever, print results every <duration> seconds (SYMMETRIC)\n");
 	}
@@ -623,7 +772,7 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 			printf("      --use_cuda=<cuda device id>");
 			printf(" Use CUDA specific device for GPUDirect RDMA testing\n");
 			printf("      --cuda_mem_type=<value>");
-			printf(" Set CUDA memory type <value>=0(device,default),1(managed),4(malloc)\n");
+			printf(" Set CUDA memory type <value>=0(device),1(managed),4(malloc),5(VMM non-localized GDR); default is auto (VMM with fallback to device); 0 forces the legacy device path\n");
 
 			printf("      --use_cuda_bus_id=<cuda full BUS id>");
 			printf(" Use CUDA specific device, based on its full PCIe address, for GPUDirect RDMA testing\n");
@@ -640,9 +789,40 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 			}
 		}
 
+		if (supa_memory_supported()) {
+			printf("      --use_supa=<supa device id>");
+			printf(" Use SUPA specific device for GPUDirect RDMA testing\n");
+
+			printf("      --use_supa_bus_id=<supa full BUS id>");
+			printf(" Use SUPA specific device, based on its full PCIe address, for GPUDirect RDMA testing\n");
+
+			if (supa_memory_dmabuf_supported()) {
+				printf("      --use_supa_dmabuf");
+				printf(" Use SUPA DMA-BUF for GPUDirect RDMA testing\n");
+			}
+		}
+
+		if (musa_memory_supported()) {
+			printf("      --use_musa=<musa device id>");
+			printf(" Use MUSA specific device for GPUDirect RDMA testing\n");
+
+			printf("      --use_musa_bus_id=<musa full BUS id>");
+			printf(" Use MUSA specific device, based on its full PCIe address, for GPUDirect RDMA testing\n");
+
+			if (musa_memory_dmabuf_supported()) {
+				printf("      --use_musa_dmabuf");
+				printf(" Use MUSA DMA-BUF for GPUDirect RDMA testing\n");
+				printf("      --use_musa_pcie_mapping");
+				printf(" Use MUSA DMABUF handle mapping via PCIe BAR1\n");
+			}
+		}
+
 		if (rocm_memory_supported()) {
 			printf("      --use_rocm=<rocm device id>");
 			printf(" Use selected ROCm device for GPUDirect RDMA testing\n");
+
+			printf("      --use_rocm_bus_id=<rocm full BUS id>");
+			printf(" Use ROCm specific device, based on its full PCIe address (domain:bus:device.function), for GPUDirect RDMA testing\n");
 
 			if (rocm_memory_dmabuf_supported()) {
 				printf("      --use_rocm_dmabuf");
@@ -682,10 +862,23 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 			printf(" Use OpenCl specific platform ID\n");
 		}
 
+		if (dm_memory_dmabuf_supported()) {
+			printf("      --use_ib_dm_dmabuf=<ib_device>");
+			printf(" Use device memory with DMA-BUF export for RDMA testing\n");
+		}
+
 		if (cuda_memory_supported() ||
 		    opencl_memory_supported()) {
 			printf("      --gpu_touch=<once\\infinite> ");
 			printf(" Set GPU touch mode to test memory accesses during the testing process.\n");
+		}
+
+		printf("      --use_cc_unprotected");
+		printf(" Allow unprotected memory allocation for CoCo guests\n");
+
+		if (system_dmabuf_memory_supported()) {
+			printf("      --use_sys_dmabuf");
+			printf(" Use system-memory DMA-heap dma-buf MR (ibv_reg_dmabuf_mr)\n");
 		}
 
 		printf("      --use_hugepages ");
@@ -695,6 +888,12 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 	if (verb == WRITE || verb == WRITE_IMM || verb == READ) {
 		printf("      --use-null-mr ");
 		printf(" Allocate a null memory region with ibv_alloc_null_mr.\n");
+	}
+
+	if (connection_type != RawEth) {
+		printf("      --mr_iova=<addr> ");
+		printf(" Register the test buffer MR at IOVA <addr> instead of its virtual address.\n");
+		printf("                         <addr> must have the same page offset as the buffer. Disables inline.\n");
 	}
 
 	if (tst == BW || tst == LAT_BY_BW) {
@@ -738,6 +937,11 @@ static void usage(const char *argv0, VerbType verb, TestType tst, int connection
 		printf("      --unsolicited_write ");
 		printf(" Use unsolicited receive for write-with-immediate\n");
 		#endif
+	}
+
+	if ((tst == LAT || tst == BW) && verb == SEND) {
+		printf("      --send_with_imm ");
+		printf(" Use send-with-immediate verb instead of send\n");
 	}
 
 	putchar('\n');
@@ -829,6 +1033,14 @@ void usage_raw_ethernet(TestType tst)
 	if (tst == BW) {
 		printf("      --raw_mcast ");
 		printf(" send raw ethernet multicast traffic. No need to specify dest MAC address\n");
+
+		printf("\n  Raw Ethernet BW receive steering :\n");
+		printf("   The receiver installs each flow rule once and gives the rules to the QPs round-robin,\n");
+		printf("   so every frame completes once. -q sets the number of sending QPs; QPs that own no\n");
+		printf("   rule post no receives. --promiscuous adds one default rule, --sniffer uses one sniffer\n");
+		printf("   rule and --raw_mcast one group attachment; these modes are mutually exclusive and count\n");
+		printf("   every frame they capture, including unrelated traffic. --mac_fwd runs on a single QP\n");
+		printf("   (-q 1). --dualport and --use-srq are not supported.\n");
 	}
 
 	printf("\n");
@@ -851,6 +1063,8 @@ static void init_perftest_params(struct perftest_parameters *user_param)
 	user_param->cpu_freq_f		= OFF;
 	user_param->connection_type	= (user_param->connection_type == RawEth) ? RawEth : RC;
 	user_param->use_null_mr		= 0;
+	user_param->use_mr_iova		= 0;
+	user_param->mr_iova		= 0;
 	user_param->use_event		= OFF;
 	user_param->eq_num		= 0;
 	user_param->use_eq_num		= OFF;
@@ -862,8 +1076,11 @@ static void init_perftest_params(struct perftest_parameters *user_param)
 	user_param->use_mcg		= OFF;
 	user_param->use_rdma_cm		= OFF;
 	user_param->work_rdma_cm	= OFF;
-	user_param->rx_depth		= (user_param->verb == SEND || user_param->verb == WRITE || user_param->verb == WRITE_IMM)
-						? DEF_RX_SEND : DEF_RX_RDMA;
+	user_param->rx_depth		= (user_param->verb == SEND ||
+					   user_param->verb == SEND_IMM ||
+					   user_param->verb == WRITE ||
+					   user_param->verb == WRITE_IMM)
+					   ? DEF_RX_SEND : DEF_RX_RDMA;
 	user_param->duplex		= OFF;
 	user_param->noPeak		= OFF;
 	user_param->req_cq_mod		= 0;
@@ -912,18 +1129,30 @@ static void init_perftest_params(struct perftest_parameters *user_param)
 	user_param->cuda_device_bus_id	= NULL;
 	user_param->use_cuda_dmabuf	= 0;
 	user_param->use_cuda_pcie_mapping = 0;
+	user_param->supa_device_id	= 0;
+	user_param->supa_device_bus_id	= NULL;
+	user_param->use_supa_dmabuf	= 0;
+	user_param->musa_device_id	= 0;
+	user_param->musa_device_bus_id	= NULL;
+	user_param->use_musa_dmabuf	= 0;
+	user_param->use_musa_pcie_mapping = 0;
 	user_param->use_rocm_dmabuf = 0;
 	user_param->use_data_direct	= 0;
-	user_param->cuda_mem_type       = CUDA_MEM_DEVICE;
+	user_param->cuda_mem_type       = CUDA_MEM_AUTO;
 	user_param->rocm_device_id	= 0;
+	user_param->rocm_device_bus_id	= NULL;
 	user_param->neuron_core_id	= 0;
 	user_param->mlu_device_id	= 0;
 	user_param->use_mlu_dmabuf	= 0;
 	user_param->opencl_platform_id	= 0;
 	user_param->opencl_device_id	= 0;
+	user_param->dm_ib_devname	= NULL;
+	user_param->use_ib_dm_dmabuf	= 0;
+	user_param->use_system_dmabuf	= 0;
 	user_param->gpu_touch		= GPU_NO_TOUCH;
 	user_param->mmap_file		= NULL;
 	user_param->mmap_offset		= 0;
+	user_param->use_cc_unprotected = 0;
 	user_param->iters_per_port[0]	= 0;
 	user_param->iters_per_port[1]	= 0;
 	user_param->wait_destroy	= 0;
@@ -980,17 +1209,30 @@ static void init_perftest_params(struct perftest_parameters *user_param)
 	user_param->perform_warm_up		= 0;
 	user_param->use_ooo			= 0;
 	user_param->disable_pcir		= 0;
-	user_param->source_ip		= NULL;
-	user_param->has_source_ip	= 0;
-	user_param->use_write_with_imm	= 0;
+	user_param->source_ip			= NULL;
+	user_param->has_source_ip		= 0;
+	user_param->use_write_with_imm		= 0;
+	user_param->use_send_with_imm		= 0;
 	user_param->use_unsolicited_write = 0;
 	user_param->congest_type	= OFF;
 	user_param->no_lock		= OFF;
-	user_param->use_ddp		= OFF;
-	user_param->no_ddp		= OFF;
+	user_param->use_enhanced_reorder		= OFF;
+	user_param->no_enhanced_reorder		= OFF;
 	user_param->connectionless		= OFF;
 	user_param->cqe_poll		= CTX_POLL_BATCH;
 	user_param->use_cqe_poll		= OFF;
+	user_param->tph_mem_type	= -1;
+	user_param->cpu_id		= -1;
+	user_param->processing_hints			= -1;
+	user_param->dynamic_cqe_poll = ON;
+	user_param->data_validation = VALIDATION_NONE;
+	user_param->data_validation_debug = OFF;
+	user_param->numa_node		= -1;
+	user_param->disable_numa	= 0;
+	CPU_ZERO(&user_param->cpu_affinity);
+	user_param->validation_fill	= VALIDATION_FILL_NONE;
+	user_param->data_start_value	= 0;
+	user_param->dump_full_buffers	= false;
 }
 
 static int open_file_write(const char* file_path)
@@ -1052,7 +1294,7 @@ static void change_conn_type(int *cptr, VerbType verb, const char *optarg)
 
 	} else if (strcmp(connStr[2], optarg)==0)  {
 		*cptr = UD;
-		if (verb != SEND) {
+		if (verb != SEND && verb != SEND_IMM) {
 			fprintf(stderr," UD connection only possible in SEND verb\n");
 			exit(1);
 		}
@@ -1075,8 +1317,8 @@ static void change_conn_type(int *cptr, VerbType verb, const char *optarg)
 		#endif
 	} else if (strcmp(connStr[6], optarg) == 0) {
 		#ifdef HAVE_SRD
-		if (verb != SEND && verb != READ && verb != WRITE && verb != WRITE_IMM) {
-			fprintf(stderr, " SRD connection only possible in SEND/READ/WRITE/WRITE_IMM verbs\n");
+		if (verb != SEND && verb != SEND_IMM && verb != READ && verb != WRITE && verb != WRITE_IMM) {
+			fprintf(stderr, " SRD connection only possible in SEND/SEND_IMM/READ/WRITE/WRITE_IMM verbs\n");
 			exit(1);
 		}
 		*cptr = SRD;
@@ -1187,6 +1429,7 @@ void  get_gbps_str_by_ibv_rate(char *rate_input_value, int *rate)
 /******************************************************************************
  *
  ******************************************************************************/
+
 void flow_rules_force_dependecies(struct perftest_parameters *user_param)
 {
 	if (user_param->flows != DEF_FLOWS) {
@@ -1222,8 +1465,38 @@ void flow_rules_force_dependecies(struct perftest_parameters *user_param)
 /******************************************************************************
  *
  ******************************************************************************/
+static int host_validation_runtime_supported(void)
+{
+#if defined(HAVE_AVX512) || defined(HAVE_AVX2) || defined(HAVE_SSE42)
+#if defined(__x86_64__) || defined(__i386__)
+#if defined(__GNUC__) || defined(__clang__)
+#if defined(HAVE_AVX512)
+	return __builtin_cpu_supports("avx512f") &&
+	       __builtin_cpu_supports("avx512bw");
+#elif defined(HAVE_AVX2)
+	return __builtin_cpu_supports("avx2");
+#elif defined(HAVE_SSE42)
+	return __builtin_cpu_supports("sse4.2");
+#endif
+#else
+	return 1;
+#endif
+#else
+	return 0;
+#endif
+#elif defined(HAVE_NEON)
+	return 1;
+#else
+	return 0;
+#endif
+}
+
+/******************************************************************************
+ *
+ ******************************************************************************/
 static void force_dependecies(struct perftest_parameters *user_param)
 {
+	int rx_depth_rounded_up = 0;
 	/*Additional configuration and assignments.*/
 	if (user_param->verb == WRITE) {
 		user_param->rx_depth = DEF_RX_RDMA;
@@ -1234,8 +1507,7 @@ static void force_dependecies(struct perftest_parameters *user_param)
 			user_param->tx_depth = user_param->iters;
 		}
 
-		if ((user_param->verb == SEND || user_param->verb == WRITE_IMM) &&
-				user_param->rx_depth > user_param->iters) {
+		if (has_recv_comp(user_param->verb) && user_param->rx_depth > user_param->iters) {
 			user_param->rx_depth = user_param->iters;
 		}
 
@@ -1297,9 +1569,9 @@ static void force_dependecies(struct perftest_parameters *user_param)
 		exit (1);
 	}
 
-	if (user_param->use_srq && user_param->verb != SEND) {
+	if (user_param->use_srq && user_param->verb != SEND && user_param->verb != SEND_IMM) {
 		printf(RESULT_LINE);
-		printf(" Using SRQ only avavilible in SEND tests.\n");
+		printf(" Using SRQ only avavilible in SEND / SEND_IMM tests.\n");
 		exit (1);
 	}
 
@@ -1311,6 +1583,139 @@ static void force_dependecies(struct perftest_parameters *user_param)
 		printf(RESULT_LINE);
 		printf(" Using Connectionless server only avavilible in Multicast, UD BW with RUN INFINITELY tests.\n");
 		exit (1);
+	}
+
+	if (validation_is_async(user_param->data_validation)) {
+		/* Require CUDA, ROCm or HOST memory */
+		if (user_param->memory_type != MEMORY_CUDA &&
+		    user_param->memory_type != MEMORY_ROCM &&
+		    user_param->memory_type != MEMORY_HOST) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation requires --use_cuda, --use_rocm or host memory\n");
+			exit(1);
+		}
+
+		if (user_param->memory_type == MEMORY_HOST &&
+		    // cppcheck-suppress knownConditionTrueFalse
+		    !host_validation_runtime_supported()) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation requires host CPU SIMD support (AVX2/SSE4.2/NEON)\n");
+			exit(1);
+		}
+
+		/* Require WRITE or READ verb */
+		if (user_param->verb != WRITE && user_param->verb != READ) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation is only supported with WRITE or READ verb\n");
+			exit(1);
+		}
+
+		/* Set validation mode based on verb */
+		user_param->validation_mode = (user_param->verb == READ) ?
+			VALIDATION_MODE_READ : VALIDATION_MODE_WRITE;
+
+		/* Require BW test type */
+		if (user_param->tst != BW) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation is only supported in bandwidth tests\n");
+			exit(1);
+		}
+
+		/* Incompatible with post_list > 1 */
+		if (user_param->post_list > 1) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation is incompatible with --post_list > 1\n");
+			exit(1);
+		}
+
+		/* Incompatible with run_infinitely */
+		if (user_param->test_method == RUN_INFINITELY) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation is incompatible with --run_infinitely\n");
+			exit(1);
+		}
+
+		/* Require RC connection (RDMA atomics needed) */
+		if (user_param->connection_type != RC) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation requires RC connection type\n");
+			exit(1);
+		}
+
+		/* Incompatible with mr_per_qp */
+		if (user_param->mr_per_qp) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation is incompatible with --mr_per_qp\n");
+			exit(1);
+		}
+
+		/* Incompatible with payload modification */
+		if (user_param->has_payload_modification) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation is incompatible with payload modification\n");
+			exit(1);
+		}
+
+		/* Incompatible with run_all (-a) */
+		if (user_param->test_method == RUN_ALL) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation is incompatible with -a (run all sizes)\n");
+			exit(1);
+		}
+
+		/* Incompatible with gpu_touch */
+		if (user_param->gpu_touch != GPU_NO_TOUCH) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation is incompatible with --gpu_touch\n");
+			exit(1);
+		}
+
+		/* Incompatible with null_mr */
+		if (user_param->use_null_mr) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation is incompatible with --use-null-mr\n");
+			exit(1);
+		}
+
+		if (user_param->test_type == ITERATIONS && user_param->iters < 32) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation requires iterations >= 32 (use -n)\n");
+			exit(1);
+                }
+
+		/* Require tx_depth >= 32 */
+		if (user_param->tx_depth < 32) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --data_validation requires tx_depth >= 32 (use -t)\n");
+			exit(1);
+		}
+
+		user_param->validation_chunk_size =
+			derive_validation_chunk_size(
+				(uint64_t)user_param->size,
+				user_param->tx_depth);
+
+		{
+			uint64_t chunk_bytes = (uint64_t)user_param->size
+					       * user_param->validation_chunk_size;
+			user_param->validation_chunks_per_qp =
+				derive_validation_chunks_per_qp(
+					chunk_bytes,
+					user_param->num_of_qps,
+					user_param->verb == READ);
+		}
+
+		if (user_param->data_validation_debug) {
+			uint64_t eff_chunk_bytes = (uint64_t)user_param->size * user_param->validation_chunk_size;
+			printf(VALIDATION_LOG_PREFIX " validation_chunk_size=%u (tx_depth=%d), "
+			       "chunk_bytes=%lu, chunks_per_qp=%d, "
+			       "ring_size=%lu bytes\n",
+			       user_param->validation_chunk_size,
+			       user_param->tx_depth,
+			       (unsigned long)eff_chunk_bytes,
+			       user_param->validation_chunks_per_qp,
+			       (unsigned long)(eff_chunk_bytes * user_param->validation_chunks_per_qp));
+		}
 	}
 
 	/* XRC Part */
@@ -1327,8 +1732,16 @@ static void force_dependecies(struct perftest_parameters *user_param)
 	if (user_param->connection_type == DC && !user_param->use_srq)
 		user_param->use_srq = ON;
 
-	if (user_param->use_srq && user_param->verb == SEND &&
-	    user_param->num_of_qps > user_param->rx_depth) {
+	/* For DC, SRQ max_wr is set to rx_depth. If num_of_qps > rx_depth,
+	 * there won't be enough receive WRs for all DCTs, causing backpressure.
+	 * Automatically adjust rx_depth to avoid this issue.
+	 */
+	if (user_param->connection_type == DC && user_param->rx_depth < user_param->num_of_qps)
+		user_param->rx_depth = user_param->num_of_qps;
+
+	if (user_param->use_srq
+	    && (user_param->verb == SEND || user_param->verb == SEND_IMM)
+	    && (user_param->num_of_qps > user_param->rx_depth)) {
 		printf(RESULT_LINE);
 		printf(" Using SRQ depth should be greater than number of QPs.\n");
 		exit (1);
@@ -1359,12 +1772,34 @@ static void force_dependecies(struct perftest_parameters *user_param)
 	}
 #endif
 
+#ifdef HAVE_SIG_OFFLOAD
+	if (user_param->sig_offload) {
+		if (user_param->connection_type != RC) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " Signature offload supported only on RC\n");
+			exit(1);
+		}
+
+		if (user_param->size % 512 != 0) {
+			printf(RESULT_LINE);
+			printf(" Signature offload requires message size to be a multiple of 512 bytes.\n");
+			exit (1);
+		}
+	}
+#endif
+
 	if (user_param->dualport == ON) {
 
 		user_param->num_of_qps *= 2;
 		if (user_param->tst != BW) {
 			printf(" Dual-port mode only supports BW tests.\n");
 			exit (1);
+		}
+
+		if (user_param->connection_type == RawEth) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " Dual-port mode is not supported for Raw Ethernet BW tests\n");
+			exit(1);
 		}
 
 		if (user_param->use_mcg){
@@ -1381,6 +1816,13 @@ static void force_dependecies(struct perftest_parameters *user_param)
 			if (user_param->test_type == ITERATIONS && (user_param->iters % user_param->post_list) != 0) {
 				printf(RESULT_LINE);
 				fprintf(stderr, "Number of iterations must be a multiple of post list size\n");
+				exit(1);
+			}
+			if ((user_param->machine == CLIENT || user_param->duplex) &&
+			    user_param->post_list > user_param->tx_depth) {
+				printf(RESULT_LINE);
+				fprintf(stderr, "Post list size (%d) must not be larger than TX depth (%d)\n",
+					user_param->post_list, user_param->tx_depth);
 				exit(1);
 			}
 			if (!user_param->req_cq_mod)
@@ -1468,6 +1910,11 @@ static void force_dependecies(struct perftest_parameters *user_param)
 			exit(1);
 		}
 
+		if (user_param->tst == BW && user_param->use_srq) {
+			fprintf(stderr," Shared Receive Queues aren't supported for Raw Ethernet BW tests\n");
+			exit(1);
+		}
+
 		if (user_param->memory_type == MEMORY_MMAP) {
 			fprintf(stderr," mmaped files aren't supported for Raw Ethernet tests\n");
 			exit(1);
@@ -1519,6 +1966,28 @@ static void force_dependecies(struct perftest_parameters *user_param)
 			fprintf(stderr," CQ moderation can't be grater than rx depth.\n");
 			user_param->cq_mod = user_param->rx_depth < user_param->tx_depth ? user_param->rx_depth : user_param->tx_depth;
 			fprintf(stderr," Changing CQ moderation to min( rx depth , tx depth) = %d.\n",user_param->cq_mod);
+		}
+
+		if (user_param->tst == BW && user_param->mac_fwd == ON && user_param->num_of_qps > 1) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " MAC forwarding supports a single QP only (got %d QPs).\n", user_param->num_of_qps);
+			fprintf(stderr, " Every frame is received once, by the QP that owns its flow, and sending it\n"
+					" from the other QPs would need received buffers handed across QPs,\n"
+					" which is not implemented. Use -q 1.\n");
+			exit(1);
+		}
+
+		if (user_param->tst == BW && user_param->use_sniffer && user_param->use_promiscuous) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --sniffer and --promiscuous can't be combined: the sniffer rule already receives all traffic of the port\n");
+			exit(1);
+		}
+
+		if (user_param->tst == BW && user_param->raw_mcast &&
+		    (user_param->use_sniffer || user_param->use_promiscuous)) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --raw_mcast can't be combined with --promiscuous or --sniffer\n");
+			exit(1);
 		}
 
 		if (user_param->raw_mcast && user_param->duplex) {
@@ -1581,8 +2050,8 @@ static void force_dependecies(struct perftest_parameters *user_param)
 		}
 	}
 
-	if ((user_param->verb == SEND || user_param->verb == WRITE_IMM) && user_param->tst == BW
-			&& user_param->machine == SERVER && !user_param->duplex ) {
+	if (has_recv_comp(user_param->verb)
+		&& user_param->tst == BW && user_param->machine == SERVER && !user_param->duplex ) {
 		if (user_param->noPeak == OFF)
 			printf(" WARNING: BW peak won't be measured in this run.\n");
 		user_param->noPeak = ON;
@@ -1600,16 +2069,25 @@ static void force_dependecies(struct perftest_parameters *user_param)
 			exit(1);
 		}
 
-		if (user_param->tst == LAT) {
+		if (user_param->tst == LAT &&
+		    user_param->verb != WRITE && user_param->verb != WRITE_IMM) {
 			printf(RESULT_LINE);
-			fprintf(stderr," run_infinitely exists only in BW tests for now.\n");
+			fprintf(stderr," run_infinitely exists only in BW and write latency tests for now.\n");
 			exit(1);
 
 		}
 
-		if (user_param->duplex && (user_param->verb == SEND || user_param->verb == WRITE_IMM)) {
+		/* A latency run never ends, so there is no single result for the
+		 * report file to hold. */
+		if (user_param->tst == LAT && user_param->out_json) {
 			printf(RESULT_LINE);
-			fprintf(stderr," run_infinitely mode is not supported in SEND or WRITE_IMM "
+			fprintf(stderr," run_infinitely latency reports to stdout only, --out_json is not supported\n");
+			exit(1);
+		}
+
+		if (user_param->duplex && has_recv_comp(user_param->verb)) {
+			printf(RESULT_LINE);
+			fprintf(stderr," run_infinitely mode is not supported in SEND, SEND_IMM or WRITE_IMM "
 					"Bidirectional BW test\n");
 			exit(1);
 		}
@@ -1618,6 +2096,9 @@ static void force_dependecies(struct perftest_parameters *user_param)
 			fprintf(stderr," run_infinitely does not support rate limit feature yet\n");
 			exit(1);
 		}
+
+		/* Measuring the CPU clock adds overhead: do it at setup, not mid-run where it disturbs traffic. */
+		get_cpu_mhz(user_param->cpu_freq_f);
 	}
 
 	if (!user_param->use_old_post_send)
@@ -1718,6 +2199,11 @@ static void force_dependecies(struct perftest_parameters *user_param)
 			fprintf(stderr," aes_xts doesn't support Inline messages\n");
 			exit(1);
 		}
+		if(user_param->sig_offload) {
+			printf(RESULT_LINE);
+			fprintf(stderr," aes_xts cannot be used with signature offload\n");
+			exit(1);
+		}
 		#else
 		printf(RESULT_LINE);
 		fprintf(stderr," aes_xts not supported\n");
@@ -1758,6 +2244,13 @@ static void force_dependecies(struct perftest_parameters *user_param)
 			fprintf(stderr, " SRD does not support RDMA_CM\n");
 			exit(1);
 		}
+#ifndef HAVE_SRD_QP_SL
+		if (user_param->sl != DEF_SL) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " SRD does not support non-default SL\n");
+			exit(1);
+		}
+#endif
 		user_param->cq_mod = 1;
 	}
 
@@ -1772,6 +2265,12 @@ static void force_dependecies(struct perftest_parameters *user_param)
 			fprintf(stderr, " Unsolicited write receive can only be used with write-with-immediate\n");
 			exit(1);
 		}
+	}
+
+	if (user_param->use_event == ON && user_param->verb == WRITE) {
+		printf(RESULT_LINE);
+		fprintf(stderr," Events feature not available on WRITE verb\n");
+		exit(1);
 	}
 
 	if ((user_param->use_srq && (user_param->tst == LAT || user_param->machine == SERVER || user_param->duplex == ON)) || user_param->use_xrc)
@@ -1801,9 +2300,10 @@ static void force_dependecies(struct perftest_parameters *user_param)
 	}
 
 	if (user_param->rate_limit_type == SW_RATE_LIMIT) {
-		if (user_param->tst != BW || user_param->verb == ATOMIC || (user_param->verb == SEND && user_param->duplex)) {
+		if (user_param->tst != BW || user_param->verb == ATOMIC
+		    || ((user_param->verb == SEND || user_param->verb == SEND_IMM) && user_param->duplex)) {
 			printf(RESULT_LINE);
-			fprintf(stderr,"SW Rate limiter cann't be executed on non-BW, ATOMIC or bidirectional SEND tests\n");
+			fprintf(stderr,"SW Rate limiter cann't be executed on non-BW, ATOMIC or bidirectional SEND / SEND_IMM tests\n");
 			exit(1);
 		}
 	} else if (user_param->rate_limit_type == HW_RATE_LIMIT) {
@@ -1906,28 +2406,69 @@ static void force_dependecies(struct perftest_parameters *user_param)
 		exit(1);
 	}
 
-	if (user_param->memory_type == MEMORY_CUDA && user_param->tst == LAT && (user_param->verb == WRITE || user_param->verb == WRITE_IMM)) {
+	if (user_param->use_mr_iova) {
+		#if !defined(HAVE_REG_MR_IOVA) && !defined(HAVE_REG_MR_EX)
 		printf(RESULT_LINE);
-		fprintf(stderr,"Perftest supports CUDA latency tests with read/send verbs only\n");
+		fprintf(stderr, "--mr_iova requires IOVA MR registration support in libibverbs\n");
+		exit(1);
+		#endif
+		if (user_param->connection_type == RawEth || user_param->mac_fwd == ON ||
+		    user_param->memory_type == MEMORY_DM || user_param->use_null_mr ||
+		    user_param->use_cc_unprotected || user_param->aes_xts || user_param->sig_offload) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "--mr_iova isn't supported with raw ethernet, mac_fwd, device memory, null MR, "
+				"cc_unprotected, aes_xts or signature offload\n");
+			exit(1);
+		}
+		if (user_param->inline_size > 0 && user_param->inline_size != DEF_INLINE) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "--mr_iova doesn't support inline messages\n");
+			exit(1);
+		}
+	}
+
+	if ((user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA) &&
+	    user_param->tst == LAT && user_param->verb == WRITE) {
+		printf(RESULT_LINE);
+		fprintf(stderr, "Perftest doesn't support device memory latency test with write (without immediate) verb; use --write_with_imm\n");
 		exit(1);
 	}
 
-	if (user_param->memory_type == MEMORY_CUDA && user_param->verb == SEND && (user_param->size <= 64 || user_param->test_method == RUN_ALL)) {
+	/* Scatter2CQE makes the provider memcpy() small receives to the SGE address,
+	 * which is not CPU accessible for device memory, or a plain IOVA with --mr_iova.
+	 */
+	if ((user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA || user_param->memory_type == MEMORY_MLU ||
+	     user_param->memory_type == MEMORY_DM || user_param->use_mr_iova) &&
+	    (user_param->verb == SEND || user_param->verb == SEND_IMM) &&
+	    (user_param->size <= 64 || user_param->test_method == RUN_ALL)) {
 		printf(RESULT_LINE);
-		printf("Scatter2CQE (size <= 64) is not supported with GPUDirect send tests: setting MLX5_SCATTER_TO_CQE=0\n");
+		printf("Scatter2CQE (size <= 64) is not supported with device memory or --mr_iova send tests: setting MLX5_SCATTER_TO_CQE=0\n");
 		if (disable_mlx5_scatter_to_cqe())
 			exit(1);
 	}
 
-	if (user_param->memory_type == MEMORY_CUDA && (int)user_param->size <= user_param->inline_size) {
+	if ((user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA) &&
+	    (int)user_param->size <= user_param->inline_size) {
 		printf(RESULT_LINE);
-		fprintf(stderr,"Perftest doesn't support CUDA tests with inline messages\n");
+		fprintf(stderr,"Perftest doesn't support device memory tests with inline messages\n");
 		exit(1);
 	}
 
-	if (user_param->memory_type == MEMORY_MLU && user_param->tst == LAT && (user_param->verb == WRITE || user_param->verb == WRITE_IMM)) {
+	if (user_param->memory_type == MEMORY_SUPA && user_param->tst == LAT && user_param->verb == WRITE) {
 		printf(RESULT_LINE);
-		fprintf(stderr,"Perftest supports MLU latency tests with read/send verbs only\n");
+		fprintf(stderr,"Perftest doesn't support SUPA latency test with write (without immediate) verb\n");
+		exit(1);
+	}
+
+	if (user_param->memory_type == MEMORY_SUPA && (int)user_param->size <= user_param->inline_size) {
+		printf(RESULT_LINE);
+		fprintf(stderr,"Perftest doesn't support SUPA tests with inline messages\n");
+		exit(1);
+	}
+
+	if (user_param->memory_type == MEMORY_MLU && user_param->tst == LAT && user_param->verb == WRITE ) {
+		printf(RESULT_LINE);
+		fprintf(stderr,"Perftest doesn't support MLU latency test with write (without immediate) verb; use --write_with_imm\n");
 		exit(1);
 	}
 
@@ -1936,6 +2477,43 @@ static void force_dependecies(struct perftest_parameters *user_param)
 		fprintf(stderr,"Perftest doesn't support MLU tests with inline messages\n");
 		exit(1);
 	}
+
+	if (user_param->memory_type == MEMORY_DM && user_param->tst == LAT && (user_param->verb == WRITE || user_param->verb == WRITE_IMM)) {
+		printf(RESULT_LINE);
+		fprintf(stderr,"Perftest doesn't support device memory latency test with write verb\n");
+		exit(1);
+	}
+
+	#ifdef HAVE_CC_UNPROTECTED_ALLOC
+	if (user_param->use_cc_unprotected) {
+		if (user_param->use_odp) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "CC unprotected memory cannot be used with ODP\n");
+			exit(1);
+		}
+
+		if (user_param->use_rdma_cm == ON || user_param->work_rdma_cm == ON) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "CC unprotected memory cannot be used with RDMA CM\n");
+			exit(1);
+		}
+		if (user_param->memory_type != MEMORY_HOST) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "CC unprotected memory requires host memory\n");
+			exit(1);
+		}
+		if (user_param->data_validation) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "CC unprotected memory cannot be used with data validation\n");
+			exit(1);
+		}
+		if (user_param->use_hugepages) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "CC unprotected memory cannot be used with hugepages\n");
+			exit(1);
+		}
+	}
+	#endif
 
 	if (user_param->use_data_direct) {
 		user_param->use_cuda_pcie_mapping = 1;
@@ -1954,10 +2532,32 @@ static void force_dependecies(struct perftest_parameters *user_param)
 	}
 
 	/* WA for a bug when rx_depth is odd in SEND */
-	if ((user_param->verb == SEND || user_param->verb == WRITE_IMM) && (user_param->rx_depth % 2 == 1) && user_param->test_method == RUN_REGULAR)
+	if (has_recv_comp(user_param->verb) && (user_param->rx_depth % 2 == 1) && user_param->test_method == RUN_REGULAR) {
 		user_param->rx_depth += 1;
+		rx_depth_rounded_up = 1;
+	}
 
-	if (user_param->test_type == ITERATIONS && user_param->iters > 20000 && user_param->noPeak == OFF && user_param->tst == BW) {
+	if (has_recv_comp(user_param->verb) &&
+	    (user_param->machine == SERVER || user_param->duplex || user_param->tst == LAT)) {
+		int rx_depth_per_qp = user_param->rx_depth;
+
+		if (user_param->use_srq) {
+			rx_depth_per_qp /= user_param->num_of_qps;
+			/* The test programs double the QP count after parsing for these modes. */
+			if ((user_param->use_xrc || user_param->connection_type == DC) &&
+			    (user_param->duplex || user_param->tst == LAT))
+				rx_depth_per_qp /= 2;
+		}
+		if (user_param->recv_post_list > rx_depth_per_qp) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "Receive post list size (%d) must not be larger than RX depth per QP (%d)\n",
+				user_param->recv_post_list, rx_depth_per_qp);
+			exit(1);
+		}
+	}
+
+	if (user_param->test_type == ITERATIONS && user_param->iters * user_param->num_of_qps > 10000000 &&
+	    user_param->noPeak == OFF && user_param->tst == BW) {
 		printf(" WARNING: BW peak won't be measured in this run.\n");
 		user_param->noPeak = ON;
 	}
@@ -1999,9 +2599,145 @@ static void force_dependecies(struct perftest_parameters *user_param)
 	}
 	#endif
 
-	if (check_intense_polling(user_param)) {
+	/* Disable dynamic polling for small iteration counts, duplex send/write_with_imm, and all LAT tests */
+	if ((user_param->test_type == ITERATIONS && user_param->iters < 3000) ||
+	    (user_param->tst == BW && user_param->duplex &&
+	     (user_param->verb == SEND || user_param->use_write_with_imm)) ||
+	    (user_param->tst == LAT)) {
+		printf("Disabling dynamic polling\n");
+		user_param->dynamic_cqe_poll = OFF;
+	}
+
+	if (user_param->dynamic_cqe_poll == OFF && check_intense_polling(user_param)) {
 		printf("Increasing CQE polling batch to %d\n", CTX_POLL_BATCH_INTENSE);
 		user_param->cqe_poll = CTX_POLL_BATCH_INTENSE;
+	}
+
+	#ifdef HAVE_REG_MR_EX
+	if (user_param->processing_hints != -1 && user_param->use_data_direct) {
+		printf(RESULT_LINE);
+		fprintf(stderr, " data direct is not supported with TPH\n");
+		exit(1);
+	}
+
+	if (user_param->tph_mem_type != -1 && user_param->cpu_id == -1) {
+		printf(RESULT_LINE);
+		fprintf(stderr, " --tph_mem requires --cpu_id to be specified\n");
+		exit(1);
+	}
+
+	if (user_param->cpu_id != -1 && user_param->tph_mem_type == -1) {
+		printf(RESULT_LINE);
+		fprintf(stderr, " --cpu_id requires --tph_mem to be specified\n");
+		exit(1);
+	}
+
+	if ((user_param->tph_mem_type != -1 || user_param->cpu_id != -1) && user_param->processing_hints == -1) {
+		printf(RESULT_LINE);
+		fprintf(stderr, " --tph_mem and --cpu_id can only be used when --ph is specified\n");
+		exit(1);
+	}
+	#endif
+
+	if (user_param->numa_node != -1 && CPU_COUNT(&user_param->cpu_affinity) > 0) {
+		printf(RESULT_LINE);
+		fprintf(stderr, " --numa_node and --pin_cores cannot be used together\n");
+		exit(1);
+	}
+	if (user_param->numa_node != -1 && user_param->disable_numa) {
+		printf(RESULT_LINE);
+		fprintf(stderr, " --numa_node and --disable_numa cannot be used together\n");
+		exit(1);
+	}
+
+	/* --pin_cores and --numa_node are only supported for non-RawEth benchmarks */
+	if (user_param->connection_type == RawEth) {
+		if (CPU_COUNT(&user_param->cpu_affinity) > 0) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --pin_cores is not supported for raw Ethernet tests\n");
+			exit(1);
+		}
+		if (user_param->numa_node != -1) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " --numa_node is not supported for raw Ethernet tests\n");
+			exit(1);
+		}
+	}
+
+	if (user_param->validation_fill != VALIDATION_FILL_NONE &&
+	    !validation_is_sync(user_param->data_validation)) {
+		printf(RESULT_LINE);
+		fprintf(stderr, " --data_validation_fill requires --data_validation=sync\n");
+		exit(1);
+	}
+
+	if (validation_is_sync(user_param->data_validation)) {
+		if (user_param->tst != BW || (user_param->verb != SEND_IMM && user_param->verb != WRITE_IMM)) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " Synchronous data validation can only be used with send bw or write bw with immediate tests.\n");
+			exit(1);
+		}
+
+		if (user_param->test_method == RUN_INFINITELY) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " Synchronous data validation is not supported with --run_infinitely.\n");
+			exit(1);
+		}
+
+		if (rx_depth_rounded_up && user_param->recv_post_list == user_param->rx_depth - 1) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " Synchronous data validation needs an even receive depth: -r %d was rounded up to %d"
+				" and no longer matches --recv_post_list.\n", user_param->rx_depth - 1, user_param->rx_depth);
+			exit(1);
+		}
+
+		if (user_param->post_list != user_param->tx_depth || user_param->recv_post_list != user_param->rx_depth) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " Invalid data validation qps configuration. Post list size should be equal to corresponding queue depth.\n");
+			exit(1);
+		}
+
+		if (user_param->tx_depth > user_param->rx_depth) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " Synchronous data validation needs the TX depth to be at most the RX depth.\n");
+			exit(1);
+		}
+
+		if (user_param->validation_fill == VALIDATION_FILL_NONE) {
+			printf(RESULT_LINE);
+			fprintf(stderr, " Synchronous data validation requires --data_validation_fill=<random|serial|pattern>\n");
+			exit(1);
+		}
+
+		if (user_param->memory_type != MEMORY_HOST) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "Synchronous data validation is supported only for host memory.\n");
+			exit(1);
+		}
+
+		if (user_param->duplex) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "Bidirectional mode not supported in data validation.\n");
+			exit(1);
+		}
+
+		if (user_param->has_payload_modification && user_param->validation_fill != VALIDATION_FILL_PATTERN) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "Payload modification input is not supported with random or serial data validation.\n");
+			exit(1);
+		}
+
+		if (user_param->mr_per_qp) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "MR per QP is not supported in data validation.\n");
+			exit(1);
+		}
+
+		if (user_param->validation_fill == VALIDATION_FILL_PATTERN && !user_param->has_payload_modification) {
+			printf(RESULT_LINE);
+			fprintf(stderr, "Payload modification input is required for pattern data validation.\n");
+			exit(1);
+		}
 	}
 
 	return;
@@ -2088,6 +2824,9 @@ enum ctx_device ib_dev_name(struct ibv_context *context)
 	} else if (attr.vendor_id == 0x209b) {
 		switch (attr.vendor_part_id) {
 			case 0x1000: dev_fname = TCU1; break;
+			case 0x1001: dev_fname = TCU1_VF; break;
+			case 0x1008: dev_fname = TCUX1; break;
+			case 0x1009: dev_fname = TCUX1_VF; break;
 			default    : dev_fname = UNKNOWN; break;
 		}
 	} else if (attr.vendor_id == 0x1f67) {
@@ -2096,6 +2835,44 @@ enum ctx_device ib_dev_name(struct ibv_context *context)
 			case 0x1023 : dev_fname = YUNSILICON_DIAMOND_NEXT; break;
 			default     : dev_fname = YUNSILICON_ANDES; break;
 		}
+	} else if (attr.vendor_id == 0x1f0f) {
+		switch (attr.vendor_part_id) {
+			case 0x3403 : dev_fname = NBL_LEONIS; break; /* leonis snic v3r1 pf */
+			case 0x3404 : dev_fname = NBL_LEONIS; break;
+			case 0x3405 : dev_fname = NBL_LEONIS; break;
+			case 0x3406 : dev_fname = NBL_LEONIS; break;
+			case 0x3407 : dev_fname = NBL_LEONIS; break;
+			case 0x3408 : dev_fname = NBL_LEONIS; break;
+			case 0x3409 : dev_fname = NBL_LEONIS; break;
+			case 0x340A : dev_fname = NBL_LEONIS; break;
+			case 0x340B : dev_fname = NBL_LEONIS; break;
+			case 0x340C : dev_fname = NBL_LEONIS; break;
+			case 0x340D : dev_fname = NBL_LEONIS; break;
+			case 0x340E : dev_fname = NBL_LEONIS; break;
+			case 0x340F : dev_fname = NBL_LEONIS; break;
+			case 0x3410 : dev_fname = NBL_LEONIS; break;
+			case 0x3411 : dev_fname = NBL_LEONIS; break;
+			case 0x3412 : dev_fname = NBL_LEONIS; break;
+			case 0x3413 : dev_fname = NBL_LEONIS; break; /* leonis snic v3r1 vf nbl_dev */
+			case 0x1047 : dev_fname = NBL_DF200; break; /* DF200 */
+			case 0x1226 : dev_fname = NBL_DF200; break; /* DF200 */
+			case 0x1227 : dev_fname = NBL_DF200; break; /* DF200 */
+			case 0x3500 : dev_fname = NBL_DRACO; break; /* DRACO pf */
+			case 0x3501 : dev_fname = NBL_DRACO; break;
+			case 0x3502 : dev_fname = NBL_DRACO; break;
+			case 0x3503 : dev_fname = NBL_DRACO; break;
+			case 0x3504 : dev_fname = NBL_DRACO; break;
+			case 0x3505 : dev_fname = NBL_DRACO; break;
+			case 0x3506 : dev_fname = NBL_DRACO; break;
+			case 0x3507 : dev_fname = NBL_DRACO; break;
+			case 0x3508 : dev_fname = NBL_DRACO; break;
+			case 0x3509 : dev_fname = NBL_DRACO; break;
+			case 0x350A : dev_fname = NBL_DRACO; break; /* DRACO vf nbl_dev */
+			case 0x1610 : dev_fname = NBL_RNIC400; break; /* RNIC400 */
+			default     : dev_fname = NBL_LEONIS;
+		}
+	} else if (attr.vendor_id == 0x1dd8) {
+		dev_fname = PENSANDO_ALL;
 	} else {
 
 		//coverity[uninit_use]
@@ -2121,10 +2898,12 @@ enum ctx_device ib_dev_name(struct ibv_context *context)
 			case 4129  : dev_fname = CONNECTX7; break;
 			case 4131  : dev_fname = CONNECTX8; break;
 			case 4133  : dev_fname = CONNECTX9; break;
+			case 4135  : dev_fname = CONNECTX10; break;
 			case 41682 : dev_fname = BLUEFIELD; break;
 			case 41683 : dev_fname = BLUEFIELD; break;
 			case 41686 : dev_fname = BLUEFIELD2; break;
 			case 41692 : dev_fname = BLUEFIELD3; break;
+			case 41695 : dev_fname = BLUEFIELD4; break;
 			case 26418 : dev_fname = CONNECTX2; break;
 			case 26428 : dev_fname = CONNECTX2; break;
 			case 26438 : dev_fname = CONNECTX2; break;
@@ -2169,8 +2948,12 @@ enum ctx_device ib_dev_name(struct ibv_context *context)
 			case 5872  : dev_fname = NETXTREME; break;
 			case 5873  : dev_fname = NETXTREME; break;
 			case 5968  : dev_fname = NETXTREME; break;
-			case 5984 : dev_fname = NETXTREME; break;
-			case 6169 : dev_fname = NETXTREME; break;
+			case 5984  : dev_fname = NETXTREME; break;
+			case 6008  : dev_fname = NETXTREME; break;
+			case 6014  : dev_fname = NETXTREME; break;
+			case 6016  : dev_fname = NETXTREME; break;
+			case 6169  : dev_fname = NETXTREME; break;
+			case 6185  : dev_fname = NETXTREME; break;
 			case 55296 : dev_fname = NETXTREME; break;
 			case 55298 : dev_fname = NETXTREME; break;
 			case 55300 : dev_fname = NETXTREME; break;
@@ -2178,6 +2961,7 @@ enum ctx_device ib_dev_name(struct ibv_context *context)
 			case 61345 : dev_fname = EFA; break; /* efa1 */
 			case 61346 : dev_fname = EFA; break; /* efa2 */
 			case 61347 : dev_fname = EFA; break; /* efa3 */
+			case 61348 : dev_fname = EFA; break; /* efa4 */
 			case 4223  : dev_fname = ERDMA; break;
 			case 41506 : dev_fname = HNS; break;
 			case 41507 : dev_fname = HNS; break;
@@ -2186,6 +2970,8 @@ enum ctx_device ib_dev_name(struct ibv_context *context)
 			case 41510 : dev_fname = HNS; break;
 			case 41512 : dev_fname = HNS; break;
 			case 41519 : dev_fname = HNS; break;
+			case 8272 : dev_fname = THEAD_NIC; break;
+			case 8273 : dev_fname = THEAD_NIC; break;
 			default	   : dev_fname = UNKNOWN;
 		}
 	}
@@ -2378,9 +3164,9 @@ static void ctx_set_max_inline(struct ibv_context *context,struct perftest_param
 	}
 
 	if (user_param->inline_size == DEF_INLINE) {
-		if (user_param->memory_type == MEMORY_CUDA){
+		if (user_param->memory_type == MEMORY_CUDA || user_param->memory_type == MEMORY_MUSA || user_param->memory_type == MEMORY_SUPA){
 			user_param->inline_size = 0;
-			printf("Perftest doesn't supports CUDA tests with inline messages: inline size set to 0\n");
+			printf("Perftest doesn't supports device memory tests with inline messages: inline size set to 0\n");
 			return;
 		}
 
@@ -2390,10 +3176,22 @@ static void ctx_set_max_inline(struct ibv_context *context,struct perftest_param
 			return;
 		}
 
+		if (user_param->memory_type == MEMORY_DM){
+			user_param->inline_size = 0;
+			return;
+		}
+
+		if (user_param->use_mr_iova) {
+			user_param->inline_size = 0;
+			printf("Perftest doesn't support --mr_iova with inline messages: inline size set to 0\n");
+			return;
+		}
+
 		if (user_param->tst == LAT) {
 			switch(user_param->verb) {
 				case WRITE_IMM:
 				case WRITE: user_param->inline_size = (user_param->connection_type == DC)? DEF_INLINE_DC : DEF_INLINE_WRITE; break;
+				case SEND_IMM:
 				case SEND : user_param->inline_size = (user_param->connection_type == DC)? DEF_INLINE_DC : (user_param->connection_type == UD)? DEF_INLINE_SEND_UD :
 					    DEF_INLINE_SEND_RC_UC_XRC ; break;
 				default   : user_param->inline_size = 0;
@@ -2412,6 +3210,23 @@ static void ctx_set_max_inline(struct ibv_context *context,struct perftest_param
 				user_param->inline_size = 48;
 			else if (current_dev == INTEL_GEN2)
 				user_param->inline_size = 101;
+			else if (current_dev == YUNSILICON_ANDES)
+				user_param->inline_size = 32;
+			else if (current_dev == YUNSILICON_DIAMOND ||
+				 current_dev == YUNSILICON_DIAMOND_NEXT)
+				user_param->inline_size = 64;
+			else if (current_dev == NBL_LEONIS) {
+				if (user_param->connection_type == UD)
+					user_param->inline_size = 0;
+				else
+					user_param->inline_size = 32;
+			} else if (current_dev == NBL_DF200 || current_dev == NBL_DRACO || current_dev == NBL_RNIC400) {
+                                if (user_param->connection_type == UD)
+                                        user_param->inline_size = 434;
+                                else
+                                        user_param->inline_size = 465;
+			} else if (current_dev == THEAD_NIC)
+				user_param->inline_size = 256;
 
 		} else {
 			user_param->inline_size = 0;
@@ -2485,7 +3300,15 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 	static int use_cuda_pcie_mapping_flag = 0;
 	static int use_data_direct_flag = 0;
 	static int cuda_mem_type_flag = 0;
+	static int use_supa_flag = 0;
+	static int use_supa_bus_id_flag = 0;
+	static int use_supa_dmabuf_flag = 0;
+	static int use_musa_flag = 0;
+	static int use_musa_bus_id_flag = 0;
+	static int use_musa_dmabuf_flag = 0;
+	static int use_musa_pcie_mapping_flag = 0;
 	static int use_rocm_flag = 0;
+	static int use_rocm_bus_id_flag = 0;
 	static int use_rocm_dmabuf_flag = 0;
 	static int use_neuron_flag = 0;
 	static int use_neuron_dmabuf_flag = 0;
@@ -2494,10 +3317,14 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 	static int use_mlu_dmabuf_flag = 0;
 	static int use_opencl_flag = 0;
 	static int opencl_platform_id_flag = 0;
+	static int use_ib_dm_dmabuf_flag = 0;
+	static int use_cc_unprotected_flag = 0;
+	static int use_system_dmabuf_flag = 0;
 	static int gpu_touch_flag = 0;
 	static int disable_pcir_flag = 0;
 	static int mmap_file_flag = 0;
 	static int mmap_offset_flag = 0;
+	static int mr_iova_flag = 0;
 	static int ipv6_flag = 0;
 	static int ipv6_addr_flag = 0;
 	static int raw_ipv6_flag = 0;
@@ -2530,6 +3357,10 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 	static int recv_post_list_flag = 0;
 	static int payload_flag = 0;
 	static int use_write_with_imm_flag = 0;
+	static int use_send_with_imm_flag = 0;
+	static int validation_fill_flag = 0;
+	static int data_start_value_flag = 0;
+	static int dump_full_buffers_flag = 0;
 	#ifdef HAVE_SRD_WITH_UNSOLICITED_WRITE_RECV
 	static int unsolicited_write_flag = 0;
 	#endif
@@ -2555,10 +3386,27 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 	static int no_lock_flag = 0;
 	#endif
 	#ifdef HAVE_OOO_RECV_WRS
-	static int no_ddp_flag = 0;
+	static int no_enhanced_reorder_flag = 0;
 	#endif
 	static int connectionless_flag = 0;
 	static int cqe_poll_flag = 0;
+	static int disable_dynamic_polling_flag = 0;
+	#ifdef HAVE_REG_MR_EX
+	static int tph_mem_flag = 0;
+	static int cpu_id_flag = 0;
+	static int processing_hints_flag = 0;
+	#endif
+
+	static int pin_cores_flag = 0;
+	static int numa_node_flag = 0;
+	static int disable_numa_flag = 0;
+
+	#ifdef HAVE_SIG_OFFLOAD
+	static int sig_offload_flag = 0;
+	#endif
+
+	static int data_validation_flag = 0;
+	static int data_validation_debug_flag = 0;
 
 	char *server_ip = NULL;
 	char *client_ip = NULL;
@@ -2666,7 +3514,15 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 			{ .name = "use_cuda_pcie_mapping", .has_arg = 0, .flag = &use_cuda_pcie_mapping_flag, .val = 1},
 			{ .name = "use_data_direct",	.has_arg = 0, .flag = &use_data_direct_flag, .val = 1},
 			{ .name = "cuda_mem_type",	.has_arg = 1, .flag = &cuda_mem_type_flag, .val = 1},
+			{ .name = "use_supa",		.has_arg = 1, .flag = &use_supa_flag, .val = 1},
+			{ .name = "use_supa_bus_id",	.has_arg = 1, .flag = &use_supa_bus_id_flag, .val = 1},
+			{ .name = "use_supa_dmabuf",	.has_arg = 0, .flag = &use_supa_dmabuf_flag, .val = 1},
+			{ .name = "use_musa",		.has_arg = 1, .flag = &use_musa_flag, .val = 1},
+			{ .name = "use_musa_bus_id",	.has_arg = 1, .flag = &use_musa_bus_id_flag, .val = 1},
+			{ .name = "use_musa_dmabuf",	.has_arg = 0, .flag = &use_musa_dmabuf_flag, .val = 1},
+			{ .name = "use_musa_pcie_mapping", .has_arg = 0, .flag = &use_musa_pcie_mapping_flag, .val = 1},
 			{ .name = "use_rocm",		.has_arg = 1, .flag = &use_rocm_flag, .val = 1},
+			{ .name = "use_rocm_bus_id",	.has_arg = 1, .flag = &use_rocm_bus_id_flag, .val = 1},
 			{ .name = "use_rocm_dmabuf",	.has_arg = 0, .flag = &use_rocm_dmabuf_flag, .val = 1},
 			{ .name = "use_neuron",		.has_arg = 1, .flag = &use_neuron_flag, .val = 1},
 			{ .name = "use_neuron_dmabuf",	.has_arg = 0, .flag = &use_neuron_dmabuf_flag, .val = 1},
@@ -2675,9 +3531,13 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 			{ .name = "use_mlu_dmabuf",	.has_arg = 0, .flag = &use_mlu_dmabuf_flag, .val = 1},
 			{ .name = "use_opencl",         .has_arg = 1, .flag = &use_opencl_flag, .val = 1},
 			{ .name = "opencl_platform_id", .has_arg = 1, .flag = &opencl_platform_id_flag, .val = 1},
+			{ .name = "use_ib_dm_dmabuf",	.has_arg = 1, .flag = &use_ib_dm_dmabuf_flag, .val = 1},
+			{ .name = "use_cc_unprotected", .has_arg = 0, .flag = &use_cc_unprotected_flag, .val = 1},
+			{ .name = "use_sys_dmabuf",	.has_arg = 0, .flag = &use_system_dmabuf_flag, .val = 1},
 			{ .name = "gpu_touch",		.has_arg = 1, .flag = &gpu_touch_flag, .val = 1},
 			{ .name = "mmap",		.has_arg = 1, .flag = &mmap_file_flag, .val = 1},
 			{ .name = "mmap-offset",	.has_arg = 1, .flag = &mmap_offset_flag, .val = 1},
+			{ .name = "mr_iova",		.has_arg = 1, .flag = &mr_iova_flag, .val = 1},
 			{ .name = "ipv6",		.has_arg = 0, .flag = &ipv6_flag, .val = 1},
 			{ .name = "ipv6-addr",		.has_arg = 0, .flag = &ipv6_addr_flag, .val = 1},
 			#ifdef HAVE_IPV6
@@ -2729,14 +3589,32 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 			#endif
 			{.name = "bind_source_ip", .has_arg = 1, .flag = &source_ip_flag, .val = 1},
 			{.name = "write_with_imm", .has_arg = 0, .flag = &use_write_with_imm_flag, .val = 1 },
+			{.name = "send_with_imm", .has_arg = 0, .flag = &use_send_with_imm_flag, .val = 1 },
 			#ifdef HAVE_OOO_RECV_WRS
-			{ .name = "no_ddp",		.has_arg = 0, .flag = &no_ddp_flag, .val = 1},
+			{ .name = "no_enhanced_reorder",		.has_arg = 0, .flag = &no_enhanced_reorder_flag, .val = 1},
 			#endif
 			#ifdef HAVE_SRD_WITH_UNSOLICITED_WRITE_RECV
 			{.name = "unsolicited_write", .has_arg = 0, .flag = &unsolicited_write_flag, .val = 1 },
 			#endif
 			{.name = "connectionless", .has_arg = 0, .flag = &connectionless_flag, .val = 1 },
 			{.name = "cqe_poll", .has_arg = 1, .flag = &cqe_poll_flag, .val = 1 },
+			#ifdef HAVE_REG_MR_EX
+			{ .name = "tph_mem",		.has_arg = 1, .flag = &tph_mem_flag, .val = 1},
+			{ .name = "cpu_id",		.has_arg = 1, .flag = &cpu_id_flag, .val = 1},
+			{ .name = "ph",		.has_arg = 1, .flag = &processing_hints_flag, .val = 1},
+			#endif
+			{ .name = "disable_dynamic_polling", .has_arg = 0, .flag = &disable_dynamic_polling_flag, .val = 1},
+			#ifdef HAVE_SIG_OFFLOAD
+			{.name = "sig_offload", .has_arg = 0, .flag = &sig_offload_flag, .val = 1 },
+			#endif
+			{.name = "data_validation", .has_arg = optional_argument, .flag = &data_validation_flag, .val = 1 },
+			{.name = "data_validation_debug", .has_arg = 0, .flag = &data_validation_debug_flag, .val = 1 },
+			{.name = "pin_cores", .has_arg = 1, .flag = &pin_cores_flag, .val = 1 },
+			{.name = "numa_node", .has_arg = 1, .flag = &numa_node_flag, .val = 1 },
+			{.name = "disable_numa", .has_arg = 0, .flag = &disable_numa_flag, .val = 1 },
+			{.name = "data_validation_fill", .has_arg = 1, .flag = &validation_fill_flag, .val = 1 },
+			{.name = "data_start_value", .has_arg = 1, .flag = &data_start_value_flag, .val = 1 },
+			{.name = "dump_full_buffers", .has_arg = 0, .flag = &dump_full_buffers_flag, .val = 1 },
 			{0}
 		};
 		if (!duplicates_checker) {
@@ -2794,15 +3672,15 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 				  if (user_param->connection_type == RawEth)
 					  user_param->raw_qos = 1;
 				  break;
-			case 'x': CHECK_VALUE_IN_RANGE_UNS(user_param->gid_index,uint8_t,MIN_GID_IX,MAX_GID_IX,"Gid index",not_int_ptr);
+			case 'x': CHECK_VALUE(user_param->gid_index,int,"Gid index",not_int_ptr);
 				  user_param->use_gid_user = 1; break;
 			case 'c': change_conn_type(&user_param->connection_type,user_param->verb,optarg); break;
-			case 'q': if (user_param->tst != BW) {
+			case 'q':CHECK_VALUE_IN_RANGE(user_param->num_of_qps,int,MIN_QP_NUM,MAX_QP_NUM,"num of Qps",not_int_ptr);
+				  if (user_param->tst != BW && user_param->num_of_qps > 1) {
 					fprintf(stderr," Multiple QPs only available on bw tests\n");
 					free(duplicates_checker);
 					return FAILURE;
 				  }
-				  CHECK_VALUE_IN_RANGE(user_param->num_of_qps,int,MIN_QP_NUM,MAX_QP_NUM,"num of Qps",not_int_ptr);
 				  break;
 			case 'I': CHECK_VALUE_IN_RANGE(user_param->inline_size,int,0,MAX_INLINE,"Max inline",not_int_ptr);
 				  if (user_param->verb == READ || user_param->verb ==ATOMIC) {
@@ -2820,7 +3698,8 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 				  break;
 			case 'M': GET_STRING(user_param->user_mgid,strdupa(optarg)); break;
 			case 'r': CHECK_VALUE_IN_RANGE(user_param->rx_depth,int,MIN_RX,MAX_RX," Rx depth",not_int_ptr);
-				  if (user_param->verb != SEND && user_param->verb != WRITE && user_param->verb != WRITE_IMM && user_param->rx_depth > DEF_RX_RDMA) {
+				  if (user_param->verb != SEND && user_param->verb != SEND_IMM &&
+				      user_param->verb != WRITE && user_param->verb != WRITE_IMM && user_param->rx_depth > DEF_RX_RDMA) {
 					  fprintf(stderr," On RDMA verbs rx depth can be only 1\n");
 					  free(duplicates_checker);
 					  return FAILURE;
@@ -2849,7 +3728,7 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 					  exit(1);
 				  }
 				  break;
-			case 'l': CHECK_VALUE(user_param->post_list,int,"Send Post List size",not_int_ptr); break;
+			case 'l': CHECK_VALUE_POSITIVE(user_param->post_list,int,"Send Post List size",not_int_ptr); break;
 			case 'D': CHECK_VALUE_POSITIVE(user_param->duration,int,"Duration period",not_int_ptr);
 				  user_param->test_type = DURATION;
 				  break;
@@ -2886,12 +3765,8 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 					  return FAILURE;
 				  }
 				  break;
-			case 'e': user_param->use_event = ON;
-				  if (user_param->verb == WRITE || user_param->verb == WRITE_IMM) {
-					  fprintf(stderr," Events feature not available on WRITE verb\n");
-					  free(duplicates_checker);
-					  return FAILURE;
-				  }
+			case 'e':
+				  user_param->use_event = ON;
 				  break;
 			case 'X':
 				  if (user_param->verb == WRITE || user_param->verb == WRITE_IMM) {
@@ -3114,14 +3989,20 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 				/* We statically define memory type options so check if requested option is actually supported. */
 				if (((use_cuda_flag || use_cuda_bus_id_flag) && !cuda_memory_supported()) ||
 				    (use_cuda_dmabuf_flag && !cuda_memory_dmabuf_supported()) ||
-				    (use_rocm_flag && !rocm_memory_supported()) ||
+				    ((use_supa_flag || use_supa_bus_id_flag) && !supa_memory_supported()) ||
+				    (use_supa_dmabuf_flag && !supa_memory_dmabuf_supported()) ||
+				    ((use_musa_flag || use_musa_bus_id_flag) && !musa_memory_supported()) ||
+				    (use_musa_dmabuf_flag && !musa_memory_dmabuf_supported()) ||
+				    ((use_rocm_flag || use_rocm_bus_id_flag) && !rocm_memory_supported()) ||
 				    (use_rocm_dmabuf_flag && !rocm_memory_dmabuf_supported()) ||
 				    (use_neuron_flag && !neuron_memory_supported()) ||
 				    (use_neuron_dmabuf_flag && !neuron_memory_dmabuf_supported()) ||
 				    (use_hl_flag && !hl_memory_supported()) ||
 				    (use_mlu_flag && !mlu_memory_supported()) ||
 				    (use_mlu_dmabuf_flag && !mlu_memory_dmabuf_supported()) ||
-				    (use_opencl_flag && !opencl_memory_supported())) {
+				    (use_opencl_flag && !opencl_memory_supported()) ||
+				    (use_ib_dm_dmabuf_flag && !dm_memory_dmabuf_supported()) ||
+				    (use_system_dmabuf_flag && !system_dmabuf_memory_supported())) {
 					printf(" Unsupported memory type\n");
 					return FAILURE;
 				}
@@ -3132,7 +4013,10 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 				/* Memory types are mutually exclucive, make sure we were not already asked to use a different memory type. */
 				if (user_param->memory_type != MEMORY_HOST &&
 				    (mmap_file_flag || use_mlu_flag || use_neuron_flag || use_hl_flag ||
-					 (use_rocm_flag && user_param->memory_type != MEMORY_ROCM) ||
+						use_ib_dm_dmabuf_flag || use_system_dmabuf_flag ||
+					 ((use_rocm_flag || use_rocm_bus_id_flag) && user_param->memory_type != MEMORY_ROCM) ||
+					 ((use_musa_flag || use_musa_bus_id_flag) && user_param->memory_type != MEMORY_MUSA) ||
+				     ((use_supa_flag || use_supa_bus_id_flag) && user_param->memory_type != MEMORY_SUPA) ||
 				     ((use_cuda_flag || use_cuda_bus_id_flag) && user_param->memory_type != MEMORY_CUDA))) {
 					fprintf(stderr, " Can't use multiple memory types\n");
 					return FAILURE;
@@ -3152,11 +4036,6 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 				}
 				if (use_cuda_dmabuf_flag) {
 					user_param->use_cuda_dmabuf = 1;
-					if (user_param->memory_type != MEMORY_CUDA) {
-						fprintf(stderr, "CUDA DMA-BUF cannot be used without CUDA\n");
-						free(duplicates_checker);
-						return FAILURE;
-					}
 					use_cuda_dmabuf_flag = 0;
 				}
 				if (use_data_direct_flag) {
@@ -3188,19 +4067,59 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 					}
 					cuda_mem_type_flag = 0;
 				}
+				if (use_supa_flag) {
+					CHECK_VALUE_NON_NEGATIVE(user_param->supa_device_id,int,"SUPA device",not_int_ptr);
+					user_param->memory_type = MEMORY_SUPA;
+					user_param->memory_create = supa_memory_create;
+					use_supa_flag = 0;
+				}
+				if (use_supa_bus_id_flag) {
+					user_param->supa_device_bus_id = strdup(optarg);
+					printf("Got PCIe address of: %s\n", user_param->supa_device_bus_id);
+					user_param->memory_type = MEMORY_SUPA;
+					user_param->memory_create = supa_memory_create;
+					use_supa_bus_id_flag = 0;
+				}
+				if (use_supa_dmabuf_flag) {
+					user_param->use_supa_dmabuf = 1;
+					use_supa_dmabuf_flag = 0;
+				}
+				if (use_musa_flag) {
+					CHECK_VALUE_NON_NEGATIVE(user_param->musa_device_id,int,"MUSA device",not_int_ptr);
+					user_param->memory_type = MEMORY_MUSA;
+					user_param->memory_create = musa_memory_create;
+					use_musa_flag = 0;
+				}
+				if (use_musa_bus_id_flag) {
+					user_param->musa_device_bus_id = strdup(optarg);
+					printf("Got PCIe address of: %s\n", user_param->musa_device_bus_id);
+					user_param->memory_type = MEMORY_MUSA;
+					user_param->memory_create = musa_memory_create;
+					use_musa_bus_id_flag = 0;
+				}
+				if (use_musa_dmabuf_flag) {
+					user_param->use_musa_dmabuf = 1;
+					use_musa_dmabuf_flag = 0;
+				}
+				if (use_musa_pcie_mapping_flag) {
+					user_param->use_musa_pcie_mapping = 1;
+					use_musa_pcie_mapping_flag = 0;
+				}
 				if (use_rocm_flag) {
 					CHECK_VALUE_NON_NEGATIVE(user_param->rocm_device_id,int,"ROCm device",not_int_ptr);
 					user_param->memory_type = MEMORY_ROCM;
 					user_param->memory_create = rocm_memory_create;
 					use_rocm_flag = 0;
 				}
+				if (use_rocm_bus_id_flag) {
+					user_param->rocm_device_bus_id = strdup(optarg);
+					printf("Got PCIe address of: %s\n", user_param->rocm_device_bus_id);
+					user_param->memory_type = MEMORY_ROCM;
+					user_param->memory_create = rocm_memory_create;
+					use_rocm_bus_id_flag = 0;
+				}
 				if (use_rocm_dmabuf_flag) {
 					user_param->use_rocm_dmabuf = 1;
-					if (user_param->memory_type != MEMORY_ROCM) {
-						fprintf(stderr, "ROCm DMA-BUF cannot be used without ROCm\n");
-						free(duplicates_checker);
-						return FAILURE;
-					}
 					use_rocm_dmabuf_flag = 0;
 				}
 				if (use_neuron_flag) {
@@ -3215,11 +4134,6 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 				}
 				if (use_neuron_dmabuf_flag) {
 					user_param->use_neuron_dmabuf = 1;
-					if (user_param->memory_type != MEMORY_NEURON) {
-						fprintf(stderr, "Neuron DMA-BUF cannot be used without Neuron device\n");
-						free(duplicates_checker);
-						return FAILURE;
-					}
 					use_neuron_dmabuf_flag = 0;
 				}
 				if (use_hl_flag) {
@@ -3237,11 +4151,6 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 				}
 				if (use_mlu_dmabuf_flag) {
 					user_param->use_mlu_dmabuf = 1;
-					if (user_param->memory_type != MEMORY_MLU) {
-						fprintf(stderr, "MLU DMA-BUF cannot be used without MLU device\n");
-						free(duplicates_checker);
-						return FAILURE;
-					}
 					use_mlu_dmabuf_flag = 0;
 				}
 
@@ -3264,6 +4173,23 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 						return FAILURE;
 					}
 					opencl_platform_id_flag = 0;
+				}
+				if (use_ib_dm_dmabuf_flag) {
+					user_param->dm_ib_devname = strdup(optarg);
+					user_param->use_ib_dm_dmabuf = 1;
+					user_param->memory_type = MEMORY_DM;
+					user_param->memory_create = dm_memory_create;
+					use_ib_dm_dmabuf_flag = 0;
+				}
+				if (use_cc_unprotected_flag) {
+					user_param->use_cc_unprotected = 1;
+					use_cc_unprotected_flag = 0;
+				}
+				if (use_system_dmabuf_flag) {
+					user_param->use_system_dmabuf = 1;
+					user_param->memory_type = MEMORY_SYSTEM_DMABUF;
+					user_param->memory_create = system_dmabuf_memory_create;
+					use_system_dmabuf_flag = 0;
 				}
 				if (gpu_touch_flag) {
 					if (!cuda_gpu_touch_supported()) {
@@ -3319,6 +4245,20 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 				if (mmap_offset_flag) {
 					CHECK_VALUE(user_param->mmap_offset,unsigned long,"mmap offset",not_int_ptr);
 					mmap_offset_flag = 0;
+				}
+				if (mr_iova_flag) {
+					char *end;
+
+					/* strtoull() accepts leading whitespace and a sign, so "-1" would parse as UINT64_MAX */
+					errno = 0;
+					user_param->mr_iova = strtoull(optarg, &end, 0);
+					if (optarg[0] < '0' || optarg[0] > '9' || errno || *end != '\0') {
+						fprintf(stderr, " Invalid --mr_iova value: %s\n", optarg);
+						free(duplicates_checker);
+						return FAILURE;
+					}
+					user_param->use_mr_iova = 1;
+					mr_iova_flag = 0;
 				}
 				if (dlid_flag) {
 					CHECK_VALUE(user_param->dlid,uint16_t,"dlid",not_int_ptr);
@@ -3433,7 +4373,7 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 					vlan_pcp_flag = 0;
 				}
 				if (recv_post_list_flag) {
-					CHECK_VALUE(user_param->recv_post_list,int,"Receive Post List size",not_int_ptr);
+					CHECK_VALUE_POSITIVE(user_param->recv_post_list,int,"Receive Post List size",not_int_ptr);
 					recv_post_list_flag = 0;
 				}
 				#ifdef HAVE_AES_XTS
@@ -3486,16 +4426,112 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 					user_param->verb = WRITE_IMM;
 					use_write_with_imm_flag = 0;
 				}
+				if (use_send_with_imm_flag) {
+					if ((user_param->tst != LAT && user_param->tst != BW) || user_param->verb != SEND) {
+						fprintf(stderr, "Send_with_imm can only be used with send_lat and send_bw tests\n");
+						return FAILURE;
+					}
+					user_param->verb = SEND_IMM;
+					use_send_with_imm_flag = 0;
+				}
+				if (validation_fill_flag) {
+
+					int i, fill_array_size = GET_ARRAY_SIZE(validationFillStr);
+					for (i = 1; i < fill_array_size; i++) {
+						if (strcmp(validationFillStr[i],optarg) == 0) {
+							user_param->validation_fill = i;
+							break;
+						}
+					}
+
+					if (i == fill_array_size) {
+						fprintf(stderr, " Invalid data validation fill. Please use random, serial or pattern.\n");
+						return FAILURE;
+					}
+
+					validation_fill_flag = 0;
+				}
+				if (data_validation_flag) {
+					if (optarg == NULL) {
+						if (optind < argc && (strcmp(argv[optind], "sync") == 0 || strcmp(argv[optind], "async") == 0)) {
+							fprintf(stderr, " The data validation kind must be given with '=': --data_validation=async or --data_validation=sync.\n");
+							return FAILURE;
+						}
+						user_param->data_validation = VALIDATION_ASYNC;
+					} else if (strcmp(optarg, "async") == 0) {
+						user_param->data_validation = VALIDATION_ASYNC;
+					} else if (strcmp(optarg, "sync") == 0) {
+						user_param->data_validation = VALIDATION_SYNC;
+					} else {
+						fprintf(stderr, " Invalid data validation kind. Please use async or sync.\n");
+						return FAILURE;
+					}
+					data_validation_flag = 0;
+				}
+				if (data_start_value_flag) {
+					user_param->data_start_value = (uint32_t)strtoul(optarg, NULL, 10);
+					data_start_value_flag = 0;
+				}
+				if (dump_full_buffers_flag) {
+					user_param->dump_full_buffers = true;
+					dump_full_buffers_flag = 0;
+				}
 				#ifdef HAVE_SRD_WITH_UNSOLICITED_WRITE_RECV
 				if (unsolicited_write_flag) {
 					user_param->use_unsolicited_write = 1;
 					unsolicited_write_flag = 0;
 				}
 				#endif
+				if (disable_dynamic_polling_flag) {
+					user_param->dynamic_cqe_poll = OFF;
+					disable_dynamic_polling_flag = 0;
+				}
+
 				if (cqe_poll_flag) {
 					CHECK_VALUE_IN_RANGE(user_param->cqe_poll,uint16_t,1,65535,"CQE Poll",not_int_ptr);
 					user_param->use_cqe_poll = ON;
+					user_param->dynamic_cqe_poll = OFF;
 					cqe_poll_flag = 0;
+				}
+				#ifdef HAVE_REG_MR_EX
+				if (tph_mem_flag) {
+					if (optarg) {
+						if (strcasecmp(optarg, "volatile") == 0 || strcasecmp(optarg, "vm") == 0) {
+							user_param->tph_mem_type = IBV_TPH_MEM_TYPE_VM;
+						} else if (strcasecmp(optarg, "persistent") == 0 || strcasecmp(optarg, "pm") == 0) {
+							user_param->tph_mem_type = IBV_TPH_MEM_TYPE_PM;
+						} else {
+							fprintf(stderr, "Invalid TPH memory type. Use 'volatile'/'vm' or 'persistent'/'pm'\n");
+							free(duplicates_checker);
+							return FAILURE;
+						}
+					}
+					tph_mem_flag = 0;
+				}
+				if (cpu_id_flag) {
+					CHECK_VALUE_NON_NEGATIVE(user_param->cpu_id,int,"cpu_id",not_int_ptr);
+					cpu_id_flag = 0;
+				}
+				if (processing_hints_flag) {
+					CHECK_VALUE_IN_RANGE(user_param->processing_hints,int,0,3,"Processing Hints",not_int_ptr);
+					processing_hints_flag = 0;
+				}
+				#endif
+				#ifdef HAVE_SIG_OFFLOAD
+				if (sig_offload_flag) {
+					user_param->sig_offload = 1;
+				}
+				#endif
+				if (pin_cores_flag) {
+					if (parse_cpu_list(optarg, &user_param->cpu_affinity)) {
+						free(duplicates_checker);
+						return FAILURE;
+					}
+				pin_cores_flag = 0;
+				}
+				if (numa_node_flag) {
+					CHECK_VALUE_NON_NEGATIVE(user_param->numa_node,int,"numa_node",not_int_ptr);
+					numa_node_flag = 0;
 				}
 				break;
 			default:
@@ -3511,6 +4547,19 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 
 	}
 	free(duplicates_checker);
+
+	if (disable_numa_flag) {
+		user_param->disable_numa = 1;
+	}
+
+	if (!disable_numa_flag && user_param->numa_node < 0 && CPU_COUNT(&user_param->cpu_affinity) == 0) {
+		cpu_set_t cur;
+		if (sched_getaffinity(0, sizeof(cpu_set_t), &cur) == 0) {
+			long online = sysconf(_SC_NPROCESSORS_ONLN);
+			if (online > 0 && CPU_COUNT(&cur) < online)
+				user_param->disable_numa = 1;
+		}
+	}
 
 #ifdef HAVE_DCS
 	if (!log_active_dci_streams_flag_was_ever_set) {
@@ -3535,13 +4584,18 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 	#endif
 
 	#ifdef HAVE_OOO_RECV_WRS
-	if (no_ddp_flag) {
-		user_param->no_ddp = 1;
+	if (no_enhanced_reorder_flag) {
+		user_param->no_enhanced_reorder = 1;
 	}
 	#endif
 
 	if (connectionless_flag) {
 		user_param->connectionless = 1;
+	}
+
+	if (data_validation_debug_flag) {
+		user_param->data_validation_debug = 1;
+		data_validation_debug_flag = 0;
 	}
 
 	if (use_null_mr_flag) {
@@ -3690,12 +4744,41 @@ int parser(struct perftest_parameters *user_param,char *argv[], int argc)
 		user_param->print_eth_func = &print_ethernet_vlan_header;
 		vlan_en = 0;
 	}
+	/* Checked after parsing so the memory type option may come in any order. */
+	if (user_param->use_cuda_dmabuf && user_param->memory_type != MEMORY_CUDA) {
+		fprintf(stderr, "CUDA DMA-BUF cannot be used without CUDA\n");
+		return FAILURE;
+	}
+	if (user_param->use_supa_dmabuf && user_param->memory_type != MEMORY_SUPA) {
+		fprintf(stderr, "SUPA DMA-BUF cannot be used without SUPA\n");
+		return FAILURE;
+	}
+	if (user_param->use_musa_dmabuf && user_param->memory_type != MEMORY_MUSA) {
+		fprintf(stderr, "MUSA DMA-BUF cannot be used without MUSA\n");
+		return FAILURE;
+	}
+	if (user_param->use_rocm_dmabuf && user_param->memory_type != MEMORY_ROCM) {
+		fprintf(stderr, "ROCm DMA-BUF cannot be used without ROCm\n");
+		return FAILURE;
+	}
+	if (user_param->use_neuron_dmabuf && user_param->memory_type != MEMORY_NEURON) {
+		fprintf(stderr, "Neuron DMA-BUF cannot be used without Neuron device\n");
+		return FAILURE;
+	}
+	if (user_param->use_mlu_dmabuf && user_param->memory_type != MEMORY_MLU) {
+		fprintf(stderr, "MLU DMA-BUF cannot be used without MLU device\n");
+		return FAILURE;
+	}
 	if(user_param->use_data_direct && !user_param->use_cuda_dmabuf){
 		fprintf(stderr, " DMABUF must be enabled in order to use Data Direct \n");
 		return FAILURE;
 	}
 	if (user_param->use_cuda_pcie_mapping && !user_param->use_cuda_dmabuf) {
 		fprintf(stderr, " CUDA PCIe mapping requires DMA-BUF\n");
+		return FAILURE;
+	}
+	if (user_param->use_musa_pcie_mapping && !user_param->use_musa_dmabuf) {
+		fprintf(stderr, " MUSA PCIe mapping requires DMA-BUF\n");
 		return FAILURE;
 	}
 	if (optind == argc - 1) {
@@ -3763,7 +4846,7 @@ int check_link_and_mtu(struct ibv_context *context,struct perftest_parameters *u
 	/* Compute Max inline size with pre found statistics values */
 	ctx_set_max_inline(context,user_param);
 
-	if (user_param->verb == READ || user_param->verb == ATOMIC)
+	if (user_param->verb == READ || user_param->verb == ATOMIC || validation_is_async(user_param->data_validation))
 		user_param->out_reads = ctx_set_out_reads(context,user_param);
 	else
 		user_param->out_reads = 1;
@@ -3829,7 +4912,7 @@ int check_link(struct ibv_context *context,struct perftest_parameters *user_para
 	/* Compute Max inline size with pre found statistics values */
 	ctx_set_max_inline(context,user_param);
 
-	if (user_param->verb == READ || user_param->verb == ATOMIC)
+	if (user_param->verb == READ || user_param->verb == ATOMIC || validation_is_async(user_param->data_validation))
 		user_param->out_reads = ctx_set_out_reads(context,user_param);
 	else
 		user_param->out_reads = 1;
@@ -3847,8 +4930,10 @@ void ctx_print_test_info(struct perftest_parameters *user_param)
 {
 	int temp = 0;
 
-	if (user_param->output != FULL_VERBOSITY)
+	if (user_param->output != FULL_VERBOSITY){
+		usleep(1); /* Yield CPU to prevent interrupt starvation on the local socket before the test starts */
 		return;
+	}
 
 	printf(RESULT_LINE);
 	printf("                    ");
@@ -3912,7 +4997,7 @@ void ctx_print_test_info(struct perftest_parameters *user_param)
 	#endif //HAVE_TD_API
 	#endif
 
-	printf(" ibv_wr* API     : %s\t\tUsing DDP      : %s\n", user_param->use_old_post_send ? "OFF" : "ON", user_param->use_ddp ? "ON" : "OFF");
+	printf(" ibv_wr* API     : %s\t\tUsing Enhanced Reorder      : %s\n", user_param->use_old_post_send ? "OFF" : "ON", user_param->use_enhanced_reorder ? "ON" : "OFF");
 	if (user_param->machine == CLIENT || user_param->duplex) {
 		printf(" TX depth        : %d\n",user_param->tx_depth);
 	}
@@ -3922,7 +5007,7 @@ void ctx_print_test_info(struct perftest_parameters *user_param)
 	if (user_param->recv_post_list > 1)
 		printf(" Recv Post List  : %d\n", user_param->recv_post_list);
 
-	if ((user_param->verb == SEND || user_param->verb == WRITE_IMM) && (user_param->machine == SERVER || user_param->duplex)) {
+	if (has_recv_comp(user_param->verb) && (user_param->machine == SERVER || user_param->duplex)) {
 		printf(" RX depth        : %d\n",user_param->rx_depth);
 	}
 
@@ -3945,7 +5030,11 @@ void ctx_print_test_info(struct perftest_parameters *user_param)
 
 	if (user_param->tst == BW) {
 		printf(" CQ Moderation   : %d\n", user_param->cq_mod);
-		printf(" CQE Poll Batch  : %hu\n", user_param->cqe_poll);
+		if (user_param->dynamic_cqe_poll == ON) {
+			printf(" CQE Poll Batch  : Dynamic\n");
+		} else {
+			printf(" CQE Poll Batch  : %hu\n", user_param->cqe_poll);
+		}
 	}
 
 	printf(" Mtu             : %lu[B]\n",user_param->connection_type == RawEth ? user_param->curr_mtu : MTU_SIZE(user_param->curr_mtu));
@@ -3973,6 +5062,8 @@ void ctx_print_test_info(struct perftest_parameters *user_param)
 
 	if (rocm_memory_supported())
 		printf(" Use ROCm memory : %s\n", user_param->memory_type == MEMORY_ROCM ? "ON" : "OFF");
+	if (musa_memory_supported())
+		printf(" Use MUSA memory : %s\n", user_param->memory_type == MEMORY_MUSA ? "ON" : "OFF");
 
 	printf(" Data ex. method : %s",exchange_state[temp]);
 
@@ -3991,6 +5082,9 @@ void ctx_print_test_info(struct perftest_parameters *user_param)
 	}
 	putchar('\n');
 
+	if (user_param->numa_node >= 0)
+		printf(" NUMA node       : %d\n", user_param->numa_node);
+
 	printf(RESULT_LINE);
 
 }
@@ -4005,6 +5099,49 @@ static float calc_cpu_util (struct perftest_parameters *user_param)
 		return ((float)ustat_diff / (ustat_diff + idle_diff)) * 100;
 	else
 		return 0;
+}
+
+/*
+ * Smallest (tcompleted[j] - tposted[i]) / (j - i + 1) over posted i <= j and
+ * signalled j: a minimum-density segment problem, solved by binary search on
+ * the answer t. A pair gives at most t iff
+ * tcompleted[j] + (t + 1) * (n - j - 1) < tposted[i] + (t + 1) * (n - i),
+ * so each step keeps a running max of the right side. Posts stamped after
+ * tcompleted[j] are skipped, as their unsigned difference wraps around. Both
+ * arrays are stamped in index order, so the posts left form a prefix that
+ * only grows with j; a slot never stamped stays 0 and has no posts.
+ */
+static cycles_t find_opt_delta(struct perftest_parameters *user_param, int n, cycles_t delta)
+{
+	cycles_t *tcompleted = user_param->tcompleted;
+	cycles_t *tposted = user_param->tposted;
+	int post_list = user_param->post_list;
+	int cq_mod = user_param->cq_mod;
+	cycles_t lo = 0, l, best;
+	int i, j, k, nj;
+
+	/* Signalled j are every cq_mod-th one and the last one, n - 1. */
+	nj = (n - 1) / cq_mod + 1;
+	/* Pair (0, n - 1) bounds t, so (t + 1) * n cannot overflow. */
+	delta = MIN(delta, (tcompleted[n - 1] - tposted[0]) / n);
+
+	while (lo < delta) {
+		l = lo + (delta - lo) / 2 + 1;
+		best = 0;
+		i = 0;
+		for (k = 0; k < nj; k++) {
+			j = MIN(k * cq_mod + cq_mod - 1, n - 1);
+			for (; i <= j && tposted[i] <= tcompleted[j]; i += post_list)
+				best = MAX(best, tposted[i] + l * (n - i));
+			if (tcompleted[j] >= tposted[0] && best > tcompleted[j] + l * (n - j - 1))
+				break;
+		}
+		if (k < nj)
+			delta = l - 1;
+		else
+			lo = l;
+	}
+	return delta;
 }
 
 /******************************************************************************
@@ -4038,27 +5175,9 @@ void print_report_bw (struct perftest_parameters *user_param, struct bw_report_d
 	if((user_param->connection_type == DC ||user_param->use_xrc) && user_param->duplex)
 		num_of_qps /= 2;
 
-	if (user_param->noPeak == OFF) {
-		int i, j;
-		cycles_t t;
-		/* Find the peak bandwidth unless asked not to in command line */
-		for (i = 0; i < num_of_calculated_iters * num_of_qps; i += user_param->post_list) {
-			for (j = ROUND_UP(i + 1, user_param->cq_mod) - 1; j < num_of_calculated_iters * num_of_qps;
-					j += user_param->cq_mod) {
-				t = (user_param->tcompleted[j] - user_param->tposted[i]) / (j - i + 1);
-				if (t < opt_delta)
-					opt_delta  = t;
-			}
-
-			/* Handle case where CQE was explicitly signaled on last iteration. */
-			if ((num_of_calculated_iters * num_of_qps) % user_param->cq_mod) {
-				j = num_of_calculated_iters * num_of_qps - 1;
-				t = (user_param->tcompleted[j] - user_param->tposted[i]) / (j - i + 1);
-				if (t < opt_delta)
-					opt_delta  = t;
-			}
-		}
-	}
+	/* Find the peak bandwidth unless asked not to in command line */
+	if (user_param->noPeak == OFF)
+		opt_delta = find_opt_delta(user_param, num_of_calculated_iters * num_of_qps, opt_delta);
 
 	cycles_to_units = get_cpu_mhz(user_param->cpu_freq_f) * 1000000;
 	if ((cycles_to_units == 0 && !user_param->cpu_freq_f)) {
@@ -4066,7 +5185,7 @@ void print_report_bw (struct perftest_parameters *user_param, struct bw_report_d
 		exit(1);
 	}
 
-	run_inf_bi_factor = (user_param->duplex && user_param->test_method == RUN_INFINITELY) ? (user_param->verb == SEND ? 1 : 2) : 1 ;
+	run_inf_bi_factor = (user_param->duplex && user_param->test_method == RUN_INFINITELY) ? ((user_param->verb == SEND || user_param->verb == SEND_IMM) ? 1 : 2) : 1 ;
 	tsize = run_inf_bi_factor * user_param->size;
 	num_of_calculated_iters *= (user_param->test_type == DURATION) ? 1 : num_of_qps;
 	location_arr = (user_param->noPeak) ? 0 : num_of_calculated_iters - 1;
@@ -4104,8 +5223,9 @@ void print_report_bw (struct perftest_parameters *user_param, struct bw_report_d
 	my_bw_rep->msgRate_avg_p2 = msgRate_avg_p2;
 	my_bw_rep->sl = user_param->sl;
 
-	if (!user_param->duplex || ((user_param->verb == SEND || user_param->verb == WRITE_IMM) && user_param->test_type == DURATION)
-			|| user_param->test_method == RUN_INFINITELY || user_param->connection_type == RawEth)
+	if (!user_param->duplex
+	    || (has_recv_comp(user_param->verb) && user_param->test_type == DURATION)
+	    || user_param->test_method == RUN_INFINITELY || user_param->connection_type == RawEth)
 		print_full_bw_report(user_param, my_bw_rep, NULL);
 
 	if (free_my_bw_rep == 1) {
@@ -4177,8 +5297,7 @@ static void write_test_info_to_file(int out_json_fds, struct perftest_parameters
 	if (user_param->recv_post_list > 1)
 		dprintf(out_json_fds, "\"Recv_Post_List\": %d,\n", user_param->recv_post_list);
 
-	if ((user_param->verb == SEND || user_param->verb == WRITE_IMM) &&
-			(user_param->machine == SERVER || user_param->duplex)) {
+	if (has_recv_comp(user_param->verb) && (user_param->machine == SERVER || user_param->duplex)) {
 		dprintf(out_json_fds, "\"RX_depth\": %d,\n",user_param->rx_depth);
 	}
 
@@ -4208,11 +5327,16 @@ static void write_test_info_to_file(int out_json_fds, struct perftest_parameters
 
 	if (user_param->memory_type == MEMORY_CUDA)
 		dprintf(out_json_fds, "\"cuda_device\": %d,\n",user_param->cuda_device_id);
+	if (user_param->memory_type == MEMORY_SUPA)
+		dprintf(out_json_fds, "\"supa_device\": %d,\n",user_param->supa_device_id);
+	if (user_param->memory_type == MEMORY_MUSA)
+		dprintf(out_json_fds, "\"musa_device\": %d,\n",user_param->musa_device_id);
 
 	if (user_param->use_rdma_cm)
 		temp = 1;
 
 	dprintf(out_json_fds, "\"Use_ROCm_memory\": \"%s\",\n", user_param->memory_type == MEMORY_ROCM ? "ON" : "OFF");
+	dprintf(out_json_fds, "\"Use_MUSA_memory\": \"%s\",\n", user_param->memory_type == MEMORY_MUSA ? "ON" : "OFF");
 
 	dprintf(out_json_fds, "\"Data_ex_method\": \"%s\"",exchange_state[temp]);
 
@@ -4274,7 +5398,8 @@ void print_full_bw_report (struct perftest_parameters *user_param, struct bw_rep
 		msgRate_avg_p2 += rem_bw_rep->msgRate_avg_p2;
 	}
 
-	if ( (user_param->duplex && rem_bw_rep != NULL) ||  (!user_param->duplex && rem_bw_rep == NULL) || (user_param->duplex && user_param->verb == SEND)) {
+	if ((user_param->duplex && rem_bw_rep != NULL) ||  (!user_param->duplex && rem_bw_rep == NULL)
+	    || (user_param->duplex && (user_param->verb == SEND || user_param->verb == SEND_IMM))) {
 		/* Verify Limits */
 		if ( ((user_param->is_limit_bw == ON )&& (user_param->limit_bw > bw_avg)) )
 			user_param->is_bw_limit_passed |= 0;
@@ -4513,20 +5638,44 @@ void write_report_lat_duration_to_file (int out_json_fd, struct perftest_paramet
 /******************************************************************************
  *
  ******************************************************************************/
-void print_report_lat_duration (struct perftest_parameters *user_param)
+static void calc_lat_duration(struct perftest_parameters *user_param, uint64_t iters,
+		cycles_t sample_time, double *latency, double *tps)
 {
 	int rtt_factor;
 	double cycles_to_units;
-	cycles_t test_sample_time;
-	double latency, tps;
 
 	rtt_factor = (user_param->verb == READ || user_param->verb == ATOMIC) ? 1 : 2;
 	cycles_to_units = get_cpu_mhz(user_param->cpu_freq_f);
 
-	test_sample_time = (user_param->tcompleted[0] - user_param->tposted[0]);
-	latency = (((test_sample_time / cycles_to_units) / rtt_factor) / user_param->iters);
-	tps = user_param->iters / (test_sample_time / (cycles_to_units * 1000000));
+	*latency = (((sample_time / cycles_to_units) / rtt_factor) / iters);
+	*tps = iters / (sample_time / (cycles_to_units * 1000000));
+}
 
+static void print_lat_duration_row(struct perftest_parameters *user_param, uint64_t iters,
+		double latency, double tps)
+{
+	if (user_param->output == OUTPUT_LAT) {
+		printf("%lf\n",latency);
+	}
+	else {
+		printf(REPORT_FMT_LAT_DUR,
+				user_param->size,
+				iters,
+				latency, tps);
+		printf( user_param->cpu_util_data.enable ? REPORT_EXT_CPU_UTIL : REPORT_EXT , calc_cpu_util(user_param));
+	}
+
+	if (user_param->counter_ctx) {
+		counters_print(user_param->counter_ctx);
+	}
+}
+
+void print_report_lat_duration (struct perftest_parameters *user_param)
+{
+	double latency, tps;
+
+	calc_lat_duration(user_param, user_param->iters,
+			user_param->tcompleted[0] - user_param->tposted[0], &latency, &tps);
 
 	if(user_param->out_json) {
 		int out_json_fd = open_file_write(user_param->out_json_file_name);
@@ -4539,20 +5688,24 @@ void print_report_lat_duration (struct perftest_parameters *user_param)
 		}
 	}
 
-	if (user_param->output == OUTPUT_LAT) {
-		printf("%lf\n",latency);
-	}
-	else {
-		printf(REPORT_FMT_LAT_DUR,
-				user_param->size,
-				user_param->iters,
-				latency, tps);
-		printf( user_param->cpu_util_data.enable ? REPORT_EXT_CPU_UTIL : REPORT_EXT , calc_cpu_util(user_param));
-	}
+	print_lat_duration_row(user_param, user_param->iters, latency, tps);
+}
 
-	if (user_param->counter_ctx) {
-		counters_print(user_param->counter_ctx);
-	}
+/******************************************************************************
+ *
+ ******************************************************************************/
+void print_report_lat_interval (struct perftest_parameters *user_param,
+		uint64_t interval_iters, cycles_t interval_time)
+{
+	double latency, tps;
+
+	/* Nothing completed: the peer is not answering, and a row of zeroes
+	 * would read as a measurement. */
+	if (!interval_iters || !interval_time)
+		return;
+
+	calc_lat_duration(user_param, interval_iters, interval_time, &latency, &tps);
+	print_lat_duration_row(user_param, interval_iters, latency, tps);
 }
 
 void print_report_fs_rate (struct perftest_parameters *user_param)
@@ -4644,6 +5797,7 @@ void print_report_fs_rate (struct perftest_parameters *user_param)
 
 	free(delta);
 }
+
 /******************************************************************************
  * End
  ******************************************************************************/

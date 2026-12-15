@@ -80,6 +80,11 @@ many different options and modes.
  Not relevant for RawEth and Write latency.
  System support required.
 .TP
+.B --sig_offload
+ Runs traffic with T10DIF type 1 signature offload feature with 512 bytes block size.
+ Not relevant for RawEth and Write latency.
+ System support required.
+.TP
 .B  --aes_block_size=<512,520,4048,4096,4160> (default 512)
  Not relevant for RawEth and Write latency.
  System support required.
@@ -167,7 +172,7 @@ many different options and modes.
  Number of exchanges (at least 5, default for write 5000 else 1000 ).
 .TP
 .B -N, --noPeak
- Cancel peak-bw calculation (default with peak up to iters=20000).
+ Cancel peak-bw calculation (default with peak up to 10000000 messages in total).
  Relevant only for bandwidth.
 .TP
 .B -o, --outs=<num>
@@ -175,7 +180,7 @@ many different options and modes.
 .TP
 .B -O, --dualport
  Run test in dual-port mode.
- Not relevant for RawEth.
+ Not supported for Raw Ethernet.
  Relevant only for bandwidth.
  System support required.
 .TP
@@ -184,6 +189,7 @@ many different options and modes.
 .TP
 .B -q, --qp=<num of qp's>
  Num of qp's(default 1).
+ In raw_ethernet_bw, the number of sending QPs and the multiplier for expected aggregate receives; both endpoints must use the same value. See raw_ethernet_bw receive steering.
  Relevant only for bandwidth.
 .TP
 .B -Q, --cq-mod
@@ -195,6 +201,7 @@ many different options and modes.
 .TP
 .B -r, --rx-depth=<dep>
  Rx queue size (default 512), if using srq, rx-depth controls max-wr size of the srq.
+ In raw_ethernet_bw, this is the receive budget per sending QP. An owner QP may be allocated a larger effective depth when several send QPs or flows steer to it. The effective depth is capped at the device QP/CQ limits with a warning; the requested -r value itself must fit.
  Relevant only for send non fsRate.
 .TP
 .B -R, --rdma_cm
@@ -262,6 +269,7 @@ many different options and modes.
 .B --use-srq
  Use a Shared Receive Queue. --rx-depth controls max-wr size of the SRQ.
  Relevant only for Send.
+ Not supported for raw_ethernet_bw.
 .TP
 .B --ipv6
  Use IPv6 GID. Default is IPv4.
@@ -291,6 +299,15 @@ many different options and modes.
 .B --mr_per_qp
  Create memory region for each qp.
  Relevant only for bandwidth.
+.TP
+.B --mr_iova=<addr>
+ Register the test buffer MR at IOVA <addr> (\fBibv_reg_mr_iova\fR(3)) instead of
+ its virtual address, and use IOVA-based addresses in all work requests.
+ <addr> must have the same page offset as the buffer. Inline is disabled.
+ The IOVA alignment, together with the buffer's DMA mapping, determines the MR
+ page size chosen by the kernel, so it can be used to exercise large
+ (e.g. >= 4GB) MTT pages. Not supported with RawEth, --mac_fwd, device memory,
+ --use-null-mr, --use_cc_unprotected, --aes_xts and --sig_offload.
 .TP
 .B --odp
  Use On Demand Paging instead of Memory Registration.
@@ -334,6 +351,10 @@ many different options and modes.
 .TP
 .B --run_infinitely
  Run test forever, print results every <duration> seconds.
+ Supported by bandwidth tests and ib_write_lat WRITE/WRITE_IMM. Latency tests
+ print interval latency and transaction rate to stdout from a separate thread,
+ with no final report and --out_json unsupported.
+ Ctrl-C stops only the local endpoint, so stop the peer separately.
 .TP
 .B --retry_count=<value>
  Set retry count value in rdma_cm mode.
@@ -358,7 +379,8 @@ many different options and modes.
  System support required.
 .TP
 .B --cuda_mem_type=<value>
- Set CUDA memory type <value>=0(device,default),1(managed),4(malloc)
+ Set CUDA memory type <value>=0(device),1(managed),4(malloc),5(VMM non-localized GDR)
+ Default is auto (VMM with fallback to device); 0 forces the legacy device path.
  Not relevant for raw_ethernet_fs_rate.
  System support required.
 .TP
@@ -366,6 +388,43 @@ many different options and modes.
  Use CUDA DMA-BUF for GPUDirect RDMA testing.
  Not relevant for raw_ethernet_fs_rate.
  System support required.
+.TP
+.B --use_supa=<supa device id>
+ Use SUPA specific device for GPUDirect RDMA testing.
+ Not relevant for raw_ethernet_fs_rate.
+ System support required.
+.TP
+.B --use_supa_bus_id=<supa full BUS id>
+ Use SUPA specific device, based on its full PCIe address, for GPUDirect RDMA testing.
+ Not relevant for raw_ethernet_fs_rate.
+ System support required.
+.TP
+.B --use_supa_dmabuf
+ Use SUPA DMA-BUF for GPUDirect RDMA testing.
+ Not relevant for raw_ethernet_fs_rate.
+ System support required.
+.TP
+.B --use_musa=<musa device id>
+ Use MUSA specific device for GPUDirect RDMA testing.
+ Not relevant for raw_ethernet_fs_rate.
+ System support required.
+.TP
+.B --use_musa_bus_id=<musa full BUS id>
+ Use MUSA specific device, based on its full PCIe address, for GPUDirect RDMA testing.
+ Not relevant for raw_ethernet_fs_rate.
+ System support required.
+.TP
+.B --use_musa_dmabuf
+ Use MUSA DMA-BUF for GPUDirect RDMA testing.
+ Not relevant for raw_ethernet_fs_rate.
+ System support required.
+.TP
+.B --use_musa_pcie_mapping
+ Use MUSA DMABUF handle mapping via PCIe BAR1.
+ Not relevant for raw_ethernet_fs_rate.
+ System support required.
+.br
+ MUSA device-memory ib_write_lat tests must use --write_with_imm explicitly.
 .TP
 .B --use_hl=<hl device id>
  Use HabanaLabs specific device for HW accelerator direct RDMA testing.
@@ -384,6 +443,11 @@ many different options and modes.
  Not relevant for raw_ethernet_fs_rate.
  System support required.
 .TP
+.B --use_rocm_bus_id=<rocm full BUS id>
+ Use ROCm specific device, based on its full PCIe address (domain:bus:device.function), for GPUDirect RDMA testing.
+ Not relevant for raw_ethernet_fs_rate.
+ System support required.
+.TP
 .B --use_rocm_dmabuf
  Use ROCm DMA-BUF for GPUDirect RDMA testing.
  Not relevant for raw_ethernet_fs_rate.
@@ -396,6 +460,18 @@ many different options and modes.
 .B --use_mlu_dmabuf
  Use MLU DMA-BUF for HW accelerator direct RDMA testing.
  System support required.
+.TP
+.B --use_ib_dm_dmabuf=<ib_device>
+ Use IB device memory (allocated via ibv_alloc_dm) with DMA-BUF export
+ (via ibv_dm_export_dmabuf_fd) for RDMA testing. The <ib_device> argument
+ specifies the IB device name (e.g. mlx5_0). The requested message size
+ must fit within the device's max_dm_size.
+ System support required (rdma-core with ibv_dm_export_dmabuf_fd).
+.TP
+.B --use_sys_dmabuf
+ Use system memory allocated from /dev/dma_heap/system and registered as a
+ DMA-BUF memory region with ibv_reg_dmabuf_mr.
+ System support required (Linux DMA heaps and rdma-core DMA-BUF registration).
 .TP
 .B --use_opencl=<opencl device id>
  Use OpenCl specific device for GPUDirect RDMA testing
@@ -410,9 +486,96 @@ many different options and modes.
  Set GPU touch mode to test memory accesses during the testing process.
  Relevant only for CUDA and OpenCL memory types
 .TP
+.B --data_validation[=async|sync]
+Defaults to async when no type is given.
+.br
+async: Enable real-time data validation for RDMA transfers.
+Validates that received data matches expected byte patterns.
+Works with both host memory (SIMD-accelerated: AVX-512/AVX2/SSE4.2/NEON)
+and GPU memory (CUDA kernel plugin, auto-detected at build time).
+tx_depth (-t) must be the same on both server and client (minimum 32).
+.br
+sync: Validate inline on the receive path. Works over any transport and any
+device, and does not require ATOMIC support, at the cost of throttling the
+sender. Send BW or write BW with immediate only. See --data_validation_fill
+for how the payload is generated.
+.br
+Requirements:
+.br
+  \- Host memory or --use_cuda
+.br
+  \- RC connection type only
+.br
+  \- WRITE or READ verb only (ib_write_bw, ib_read_bw)
+.br
+  \- Bandwidth tests only (not latency)
+.br
+Incompatible with: -a, --post_list>1, --run_infinitely, --mr_per_qp,
+.br
+                   --gpu_touch, --use-null-mr, --payload_file_path
+.br
+Note: some bandwidth degradation is expected (mainly in READ mode).
+Using 2MB or 1GB huge pages will improve bandwidth in most cases.
+.TP
+.B --data_validation_fill=<random|serial|pattern>
+How sync data validation generates the payload. Required with --data_validation=sync.
+ random: Data is randomized.
+ serial: Data is filled with sequential numeric series. Use --data_start_value=<N> to set starting point.
+ pattern: Data is filled using contents of file provided by --payload_file_path=<file>.
+Requires --data_validation=sync.
+.TP
+.B --data_start_value
+Starting value for serial data validation. Set to 0 by default.
+.TP
+.B --dump_full_buffers
+Dump the full reference and received buffers on a data validation failure,
+instead of only the mismatching DWORDs. Written as hex and both buffers, so a
+failure under -a can reach tens of megabytes. Off by default.
+.TP
+.B --data_validation_debug
+Enable verbose debug output for data validation.
+Shows per-validator thread stats, marker distribution, CPU pinning,
+SIMD path selection, and mismatch classification details.
+.TP
 .B --use_hugepages
  Use Hugepages instead of contig, memalign allocations.
  Not relevant for raw_ethernet_fs_rate.
+.TP
+.B --pin_cores=<cpu_list>
+ Set CPU affinity for the benchmark thread. Accepts taskset-like syntax:
+ single core (0), comma-separated list (0,2,4), range (0-3), or mixed (0-3,8,12-15).
+ Mutually exclusive with --numa_node.
+ Not relevant for RawEth.
+.TP
+.B --numa_node=<numa_node_id>
+ Bind the benchmark thread and memory allocations to the specified NUMA node.
+ Mutually exclusive with --pin_cores and --disable_numa. Requires libnuma.
+ Not relevant for RawEth.
+.TP
+.B --disable_numa
+ Disable automatic NUMA node detection and binding.
+ By default, perftest detects the NIC's NUMA node via sysfs and binds to it.
+ If an external tool (e.g. taskset or numactl) has already restricted CPU affinity,
+ perftest detects this and skips automatic binding automatically.
+ Use this flag to explicitly disable all NUMA binding.
+ Mutually exclusive with --numa_node.
+ Not relevant for RawEth.
+.TP
+.B --tph_mem=<memory_type>
+ Set TPH memory type.
+ <memory_type> can be 'persistent'/'pm' or 'volatile'/'vm'.
+ Must be used together with --ph flag.
+ Requires hardware and driver support for TPH functionality.
+.TP
+.B --cpu_id=<cpu_core_id>
+ Specify the CPU core ID that should handle the TPH request.
+ Must be used together with --tph_mem flag.
+ Requires hardware and driver support for TPH functionality.
+.TP
+.B --ph=<processing_hints>
+ Specify processing hints for TPH:
+  0 = Bidirectional, 1 = Requester, 2 = Target (Completer), 3 = Target with priority.
+ Requires hardware and driver support for TPH functionality.
 .TP
 .B --wait_destroy=<seconds>
  Wait <seconds> before destroying allocated resources (QP/CQ/PD/MR..).
@@ -493,10 +656,12 @@ many different options and modes.
 .TP
 .B -v, --mac_fwd
  Run mac forwarding test.
+ raw_ethernet_bw forwards on a single QP only (-q 1).
  Not relevant for raw_ethernet_fs_rate.
 .TP
 .B --flows
  Set number of TCP/UDP flows, starting from <src_port, dst_port>.
+ In raw_ethernet_bw, distinct flows spread receive traffic across owner QPs; increasing -q alone does not create receive rules.
  Not relevant for raw_ethernet_fs_rate.
 .TP
 .B --flows_burst
@@ -505,6 +670,7 @@ many different options and modes.
 .TP
 .B --promiscuous
  Run promiscuous mode.
+ In raw_ethernet_bw, adds one default rule, which receives the traffic no other rule takes. Every captured frame is counted, including unrelated traffic. Can't be combined with --sniffer or --raw_mcast.
  Not relevant for raw_ethernet_fs_rate.
 .TP
 .B --reply_every
@@ -513,6 +679,7 @@ many different options and modes.
 .TP
 .B --sniffer
  Run sniffer mode.
+ In raw_ethernet_bw, one sniffer rule receives all of the port's traffic, and every captured frame is counted, including unrelated traffic. Can't be combined with --promiscuous or --raw_mcast.
  Not relevant for raw_ethernet_fs_rate.
  System support required.
 .TP
@@ -528,7 +695,17 @@ many different options and modes.
  System support required.
 .TP
 .B --raw_mcast.
+ The receiver attaches one QP to the multicast group.
+ Can't be combined with --promiscuous or --sniffer.
  Relevant only for bandwidth.
+.SS raw_ethernet_bw receive steering
+A NIC delivers a frame once to every QP whose rule matches it. The receiver of raw_ethernet_bw therefore installs each flow rule once and gives the rules to the QPs round-robin, starting with the lowest QP, so every frame completes once. QPs that own no rule post no receive WQEs, and with --iters the receiver counts the completions of all QPs together. Dual-port mode and shared receive queues are not supported.
+.PP
+Raw Ethernet has no parameter exchange. Both endpoints must use matching -q, --flows, and L2/L3/L4 packet fields. The receiver sizes each owner QP for the aggregate traffic steered to it.
+.PP
+L2-only rules match the destination MAC, and IP-only rules without UDP/TCP ports match the source and destination IP addresses. Finite tests with either broad rule require an isolated link or VLAN. Any unrelated matching frame is counted as test traffic and can cause strict receive accounting to fail.
+.PP
+Larger owner queues absorb bursts but cannot make one receive QP sustain an unlimited aggregate packet rate. Use distinct UDP/TCP --flows to spread packet-rate tests. Duration mode avoids waiting for an exact receive count, but dropped frames still reduce the measured receive rate.
 .SH AUTHORS
 .TP
 .B  Hassan Khadour <hkhadour@nvidia.com>

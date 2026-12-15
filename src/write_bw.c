@@ -42,6 +42,7 @@
 #include "perftest_parameters.h"
 #include "perftest_resources.h"
 #include "perftest_communication.h"
+#include "perftest_negotiation.h"
 
 /******************************************************************************
  ******************************************************************************/
@@ -81,6 +82,11 @@ int main(int argc, char *argv[])
 	ib_dev = ctx_find_dev(&user_param.ib_devname);
 	if (!ib_dev) {
 		fprintf(stderr," Unable to find the Infiniband/RoCE device\n");
+		goto return_error;
+	}
+
+	/* Set the affinity to the CPU cores or NUMA node */
+	if (set_process_affinity(ib_dev->ibdev_path, &user_param)) {
 		goto return_error;
 	}
 
@@ -146,6 +152,13 @@ int main(int argc, char *argv[])
 		goto free_mem;
 	}
 
+	/* Negotiate parameters. */
+	if (negotiate_params(&ctx, &user_comm, &user_param)) {
+		fprintf(stderr, " Failed to negotiate parameters\n");
+		dealloc_ctx(&ctx, &user_param);
+		goto free_mem;
+	}
+
 	/* Create RDMA CM resources and connect through CM. */
 	if (user_param.work_rdma_cm == ON) {
 		rc = create_rdma_cm_connection(&ctx, &user_param, &user_comm,
@@ -163,6 +176,13 @@ int main(int argc, char *argv[])
 			dealloc_ctx(&ctx, &user_param);
 			goto free_mem;
 		}
+	}
+
+	/* Initialize data validation for receiver side */
+	if (validation_is_async(user_param.data_validation) &&
+		(user_param.machine == SERVER || user_param.duplex) &&
+		data_validation_init(&ctx, &user_param)) {
+		goto destroy_context;
 	}
 
 	/* Set up the Connection. */
@@ -222,10 +242,29 @@ int main(int argc, char *argv[])
 		ctx_print_pingpong_data(&rem_dest[i],&user_comm);
 	}
 
+	if (user_param.use_event) {
+		if (ibv_req_notify_cq(ctx.send_cq, 0)) {
+			fprintf(stderr, " Couldn't request CQ notification\n");
+			goto destroy_context;
+		}
+		if (ibv_req_notify_cq(ctx.recv_cq, 0)) {
+			fprintf(stderr, " Couldn't request CQ notification\n");
+			goto destroy_context;
+		}
+	}
+
 	/* An additional handshake is required after moving qp to RTR. */
 	if (ctx_hand_shake(&user_comm,&my_dest[0],&rem_dest[0])) {
 		fprintf(stderr," Failed to exchange data between server and clients\n");
 		goto destroy_context;
+	}
+
+	if (user_param.machine == SERVER && validation_is_sync(user_param.data_validation)) {
+		ctx.data_validation_hint = (uint32_t)rem_dest->tail_markers_vaddr;
+		if (create_data_validation_reference_buffer(&ctx, &user_param)) {
+			fprintf(stderr," Failed to allocate and randomize data validation buffer at server side\n");
+			goto free_mem;
+		}
 	}
 
 	if (user_param.output == FULL_VERBOSITY) {
@@ -244,9 +283,13 @@ int main(int argc, char *argv[])
 	/* For half duplex write tests, server just waits for client to exit */
 	if (user_param.machine == SERVER && user_param.verb == WRITE && !user_param.duplex) {
 
+		if (validation_is_async(user_param.data_validation) &&
+			data_validation_start(&ctx, &user_param, NULL))
+			goto free_mem;
+
 		if (ctx_hand_shake(&user_comm,&my_dest[0],&rem_dest[0])) {
 			fprintf(stderr," Failed to exchange data between server and clients\n");
-			goto free_mem;
+			goto destroy_context;
 		}
 
 		xchg_bw_reports(&user_comm, &my_bw_rep,&rem_bw_rep,atof(user_param.rem_version));
@@ -259,7 +302,7 @@ int main(int argc, char *argv[])
 
 		if (ctx_close_connection(&user_comm,&my_dest[0],&rem_dest[0])) {
 			fprintf(stderr,"Failed to close connection between server and client\n");
-			goto free_mem;
+			goto destroy_context;
 		}
 
 		if (user_param.output == FULL_VERBOSITY) {
@@ -269,7 +312,12 @@ int main(int argc, char *argv[])
 				printf(RESULT_LINE);
 		}
 
+		if (validation_is_async(user_param.data_validation))
+			data_validation_stop_and_report(&ctx, &user_param, NULL);
+
 		if (user_param.work_rdma_cm == ON) {
+			if (validation_is_async(user_param.data_validation))
+				data_validation_destroy(&ctx);
 			if (destroy_ctx(&ctx,&user_param)) {
 				fprintf(stderr, "Failed to destroy resources\n");
 				goto destroy_cm_context;
@@ -288,6 +336,8 @@ int main(int argc, char *argv[])
 			return SUCCESS;
 		}
 
+		if (validation_is_async(user_param.data_validation))
+			data_validation_destroy(&ctx);
 		free(my_dest);
 		free(rem_dest);
 		free(user_param.ib_devname);
@@ -299,6 +349,10 @@ int main(int argc, char *argv[])
 		return SUCCESS;
 	}
 
+	/* In unidir WRITE with data_validation, client waits for server to start validation kernel */
+	if (validation_is_async(user_param.data_validation)) {
+		sleep(2);
+	}
 	if (user_param.test_method == RUN_ALL) {
 
 		for (i = 1; i < 24 ; ++i) {
@@ -312,7 +366,7 @@ int main(int argc, char *argv[])
 			    (user_param.machine == SERVER || user_param.duplex)) {
 				if (ctx_set_recv_wqes(&ctx,&user_param)) {
 					fprintf(stderr," Failed to post receive recv_wqes\n");
-					goto free_mem;
+					goto destroy_context;
 				}
 			}
 
@@ -323,14 +377,14 @@ int main(int argc, char *argv[])
 					fprintf(stderr, "Skipping\n");
 				} else if(perform_warm_up(&ctx, &user_param)) {
 					fprintf(stderr, "Problems with warm up\n");
-					goto free_mem;
+					goto destroy_context;
 				}
 			}
 
 			if(user_param.duplex || user_param.verb == WRITE_IMM) {
 				if (ctx_hand_shake(&user_comm,&my_dest[0],&rem_dest[0])) {
 					fprintf(stderr,"Failed to sync between server and client between different msg sizes\n");
-					goto free_mem;
+					goto destroy_context;
 				}
 			}
 
@@ -338,28 +392,28 @@ int main(int argc, char *argv[])
 
 				if(run_iter_bi(&ctx,&user_param)){
 					fprintf(stderr," Failed to complete run_iter_bi function successfully\n");
-					goto free_mem;
+					goto destroy_context;
 				}
 
 			} else if (user_param.machine == CLIENT || user_param.verb != WRITE_IMM) {
 
-				if(run_iter_bw(&ctx,&user_param)) {
+				if ((validation_is_async(user_param.data_validation) ? run_iter_bw_dv : run_iter_bw)(&ctx,&user_param)) {
 					fprintf(stderr," Failed to complete run_iter_bw function successfully\n");
-					goto free_mem;
+					goto destroy_context;
 				}
 
 			} else if (user_param.machine == SERVER) {
 
 				if(run_iter_bw_server(&ctx,&user_param)) {
 					fprintf(stderr," Failed to complete run_iter_bw_server function successfully\n");
-					goto free_mem;
+					goto destroy_context;
 				}
 			}
 
 			if (user_param.verb == WRITE_IMM || (user_param.duplex && (atof(user_param.version) >= 4.6))) {
 				if (ctx_hand_shake(&user_comm,&my_dest[0],&rem_dest[0])) {
 					fprintf(stderr,"Failed to sync between server and client between different msg sizes\n");
-					goto free_mem;
+					goto destroy_context;
 				}
 			}
 
@@ -379,7 +433,7 @@ int main(int argc, char *argv[])
 		if (user_param.verb == WRITE_IMM && (user_param.machine == SERVER || user_param.duplex)) {
 			if (ctx_set_recv_wqes(&ctx,&user_param)) {
 				fprintf(stderr," Failed to post receive recv_wqes\n");
-				goto free_mem;
+				goto destroy_context;
 			}
 		}
 
@@ -388,15 +442,21 @@ int main(int argc, char *argv[])
 			if (user_param.perform_warm_up) {
 				if(perform_warm_up(&ctx, &user_param)) {
 					fprintf(stderr, "Problems with warm up\n");
-					goto free_mem;
+					goto destroy_context;
 				}
 			}
 		}
 
+		/* Start validation for duplex mode */
+		if (validation_is_async(user_param.data_validation) && user_param.duplex &&
+			data_validation_start(&ctx, &user_param,
+				user_param.machine == SERVER ? "SERVER" : "CLIENT"))
+			goto free_mem;
+
 		if(user_param.duplex || user_param.verb == WRITE_IMM) {
 			if (ctx_hand_shake(&user_comm,&my_dest[0],&rem_dest[0])) {
 				fprintf(stderr,"Failed to sync between server and client between different msg sizes\n");
-				goto free_mem;
+				goto destroy_context;
 			}
 		}
 
@@ -404,22 +464,31 @@ int main(int argc, char *argv[])
 
 			if(run_iter_bi(&ctx,&user_param)){
 				fprintf(stderr," Failed to complete run_iter_bi function successfully\n");
-				goto free_mem;
+				goto destroy_context;
 			}
 
 		} else if (user_param.machine == CLIENT || user_param.verb != WRITE_IMM) {
 
-			if(run_iter_bw(&ctx,&user_param)) {
+			if ((validation_is_async(user_param.data_validation) ? run_iter_bw_dv : run_iter_bw)(&ctx,&user_param)) {
 				fprintf(stderr," Failed to complete run_iter_bw function successfully\n");
-				goto free_mem;
+				goto destroy_context;
 			}
 
 		} else if (user_param.machine == SERVER) {
 
 			if(run_iter_bw_server(&ctx,&user_param)) {
 				fprintf(stderr," Failed to complete run_iter_bw_server function successfully\n");
+				goto destroy_context;
+			}
+		}
+
+		/* Sync before stopping validation for duplex mode */
+		if (validation_is_async(user_param.data_validation) && user_param.duplex) {
+			if (ctx_hand_shake(&user_comm, &my_dest[0], &rem_dest[0])) {
+				fprintf(stderr, "Failed to sync before stopping validation\n");
 				goto free_mem;
 			}
+			usleep(100000);  /* 100ms delay for validator to drain */
 		}
 
 		print_report_bw(&user_param,&my_bw_rep);
@@ -452,26 +521,26 @@ int main(int argc, char *argv[])
 		else if (user_param.machine == SERVER && user_param.verb == WRITE_IMM) {
 			if (ctx_set_recv_wqes(&ctx,&user_param)) {
 				fprintf(stderr," Failed to post receive recv_wqes\n");
-				goto free_mem;
+				goto destroy_context;
 			}
 		}
 
 		if (user_param.verb == WRITE_IMM) {
 			if (ctx_hand_shake(&user_comm,&my_dest[0],&rem_dest[0])) {
 				fprintf(stderr,"Failed to exchange data between server and clients\n");
-				goto free_mem;
+				goto destroy_context;
 			}
 		}
 
 		if (user_param.machine == CLIENT || user_param.verb == WRITE) {
 			if(run_iter_bw_infinitely(&ctx,&user_param)) {
 				fprintf(stderr," Error occurred while running infinitely! aborting ...\n");
-				goto free_mem;
+				goto destroy_context;
 			}
 		} else if (user_param.machine == SERVER && user_param.verb == WRITE_IMM) {
 			if(run_iter_bw_infinitely_server(&ctx,&user_param)) {
 				fprintf(stderr," Error occurred while running infinitely on server! aborting ...\n");
-				goto free_mem;
+				goto destroy_context;
 			}
 		}
 	}
@@ -483,11 +552,17 @@ int main(int argc, char *argv[])
 			printf(RESULT_LINE);
 	}
 
+	/* Stop validation for duplex mode (after result line) */
+	if (validation_is_async(user_param.data_validation) && user_param.duplex) {
+		data_validation_stop_and_report(&ctx, &user_param,
+				user_param.machine == SERVER ? "SERVER" : "CLIENT");
+	}
+
 	/* For half duplex write tests, server just waits for client to exit */
 	if (user_param.machine == CLIENT && user_param.verb == WRITE && !user_param.duplex) {
 		if (ctx_hand_shake(&user_comm,&my_dest[0],&rem_dest[0])) {
 			fprintf(stderr," Failed to exchange data between server and clients\n");
-			goto free_mem;
+			goto destroy_context;
 		}
 
 		xchg_bw_reports(&user_comm, &my_bw_rep,&rem_bw_rep,atof(user_param.rem_version));
@@ -496,7 +571,7 @@ int main(int argc, char *argv[])
 	/* Closing connection. */
 	if (ctx_close_connection(&user_comm,&my_dest[0],&rem_dest[0])) {
 		fprintf(stderr,"Failed to close connection between server and client\n");
-		goto free_mem;
+		goto destroy_context;
 	}
 
 	if (!user_param.is_bw_limit_passed && (user_param.is_limit_bw == ON ) ) {
@@ -509,6 +584,8 @@ int main(int argc, char *argv[])
 		goto destroy_context;
 	}
 	if (user_param.work_rdma_cm == ON) {
+		if (validation_is_async(user_param.data_validation))
+			data_validation_destroy(&ctx);
 		if (destroy_ctx(&ctx,&user_param)) {
 			fprintf(stderr, "Failed to destroy resources\n");
 			goto destroy_cm_context;
@@ -528,6 +605,8 @@ int main(int argc, char *argv[])
 		return SUCCESS;
 	}
 
+	if (validation_is_async(user_param.data_validation))
+		data_validation_destroy(&ctx);
 	free(rem_dest);
 	free(my_dest);
 	free(user_param.ib_devname);
@@ -539,6 +618,8 @@ int main(int argc, char *argv[])
 	return SUCCESS;
 
 destroy_context:
+	if (validation_is_async(user_param.data_validation))
+		data_validation_destroy(&ctx);
 	if (destroy_ctx(&ctx,&user_param))
 		fprintf(stderr, "Failed to destroy resources\n");
 destroy_cm_context:

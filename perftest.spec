@@ -1,14 +1,17 @@
 Name:           perftest
 Summary:        IB Performance tests
-Version:        25.04.0
+Version:        26.10.10
 Release:        0.0
 License:        BSD 3-Clause, GPL v2 or later
 Group:          Productivity/Networking/Diagnostic
-Source:         http://www.openfabrics.org/downloads/%{name}-%{version}.tar.gz
+Source:         %{name}-%{version}.tar.gz
 Url:            http://www.openfabrics.org
 BuildRoot:      %{_tmppath}/%{name}-%{version}-build
 BuildRequires:  libibverbs-devel librdmacm-devel libibumad-devel
 BuildRequires:  pciutils-devel
+BuildRequires:  autoconf automake gcc-c++ libtool
+
+%global __requires_exclude_from ^%{_libdir}/libperftest_kernels\.so$
 
 %description
 gen3 uverbs microbenchmarks
@@ -17,21 +20,24 @@ gen3 uverbs microbenchmarks
 %setup -q
 
 %build
-%configure \
-%if %{?_cuda_h_path:1}0
-        CUDA_H_PATH=%{_cuda_h_path}
-%endif
+%configure %{?_cuda_h_path:CUDA_H_PATH=%{_cuda_h_path}}
 %{__make}
 chmod -x runme
 
 %install
 rm -rf $RPM_BUILD_ROOT
 make DESTDIR=%{buildroot} install
+echo "" > perftest-cuda.files
+if [ -f libperftest_kernels.so ]; then
+    install -d %{buildroot}%{_libdir}
+    install -m 755 libperftest_kernels.so %{buildroot}%{_libdir}/
+    echo "%{_libdir}/libperftest_kernels.so" > perftest-cuda.files
+fi
 
 %clean
 rm -rf ${RPM_BUILD_ROOT}
 
-%files
+%files -f perftest-cuda.files
 %defattr(-, root, root)
 %doc README COPYING runme
 %_bindir/*

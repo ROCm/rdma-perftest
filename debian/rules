@@ -18,4 +18,7 @@ export DH_OPTIONS
 
 
 %:
-	dh $@ 
+	dh $@
+
+override_dh_shlibdeps:
+	dh_shlibdeps --exclude=libperftest_kernels.so

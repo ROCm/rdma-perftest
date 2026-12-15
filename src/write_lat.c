@@ -47,6 +47,7 @@
 #include "perftest_parameters.h"
 #include "perftest_resources.h"
 #include "perftest_communication.h"
+#include "perftest_negotiation.h"
 
 /******************************************************************************
  *
@@ -81,11 +82,13 @@ int main(int argc, char *argv[])
 		goto return_error;
 	}
 
-	/* In case of ib_write_lat, PCI relaxed ordering should be disabled since we're polling for data change
-	 * of last packet so in case of relaxed odering we might get the last packet in wrong order thus the test
-	 * would be incorrect
+	/* For plain RDMA_WRITE latency we poll for a data change of the last packet's last byte, so under
+	 * relaxed ordering we might observe that byte before the rest of the payload, making the test incorrect.
+	 * WRITE_IMM latency detects arrival via a receive completion (CQE), not last-byte polling, so it is
+	 * ordering-safe and must not disable relaxed ordering.
 	 */
-	user_param.disable_pcir = 1;
+	if (user_param.verb == WRITE)
+		user_param.disable_pcir = 1;
 
 	if (user_param.use_xrc || user_param.connection_type == DC) {
 		user_param.num_of_qps *= 2;
@@ -95,6 +98,11 @@ int main(int argc, char *argv[])
 	ib_dev = ctx_find_dev(&user_param.ib_devname);
 	if (!ib_dev) {
 		fprintf(stderr," Unable to find the Infiniband/RoCE device\n");
+		goto return_error;
+	}
+
+	/* Set the affinity to the CPU cores or NUMA node */
+	if (set_process_affinity(ib_dev->ibdev_path, &user_param)) {
 		goto return_error;
 	}
 
@@ -157,6 +165,13 @@ int main(int argc, char *argv[])
 	/* Allocating arrays needed for the test. */
 	if(alloc_ctx(&ctx,&user_param)){
 		fprintf(stderr, "Couldn't allocate context\n");
+		goto free_mem;
+	}
+
+	/* Negotiate parameters. */
+	if (negotiate_params(&ctx, &user_comm, &user_param)) {
+		fprintf(stderr, " Failed to negotiate parameters\n");
+		dealloc_ctx(&ctx, &user_param);
 		goto free_mem;
 	}
 
@@ -243,6 +258,17 @@ int main(int argc, char *argv[])
 		ctx_print_pingpong_data(&rem_dest[i],&user_comm);
 	}
 
+	if (user_param.use_event) {
+		if (ibv_req_notify_cq(ctx.send_cq, 0)) {
+			fprintf(stderr, " Couldn't request CQ notification\n");
+			goto destroy_context;
+		}
+		if (ibv_req_notify_cq(ctx.recv_cq, 0)) {
+			fprintf(stderr, " Couldn't request CQ notification\n");
+			goto destroy_context;
+		}
+	}
+
 	/* An additional handshake is required after moving qp to RTR. */
 	if (ctx_hand_shake(&user_comm,my_dest,rem_dest)) {
 		fprintf(stderr,"Failed to exchange data between server and clients\n");
@@ -258,8 +284,9 @@ int main(int argc, char *argv[])
 	}
 
 	if (user_param.test_method == RUN_ALL) {
+		uint64_t max_size = user_param.size;
 
-		for (i = 1; i < 24 ; ++i) {
+		for (i = 1; i < 24 && ((uint64_t)1 << i) <= max_size ; ++i) {
 			user_param.size = (uint64_t)1 << i;
 
 			if (user_param.verb == WRITE_IMM) {
@@ -295,6 +322,10 @@ int main(int argc, char *argv[])
 		}
 
 	} else {
+		/* An infinite run shares the setup below; it differs only in the
+		 * loop it enters and in having no single result to report. */
+		int run_infinitely = (user_param.test_method == RUN_INFINITELY);
+		int err;
 
 		if (user_param.verb == WRITE_IMM) {
 			/* Post recevie recv_wqes fo current message size */
@@ -312,21 +343,30 @@ int main(int argc, char *argv[])
 				goto free_mem;
 			}
 
-			if(run_iter_lat_write_imm(&ctx,&user_param)) {
-				fprintf(stderr,"Test exited with Error\n");
-				goto free_mem;
-			}
+			err = run_infinitely ?
+				run_iter_lat_write_imm_infinitely(&ctx,&user_param) :
+				run_iter_lat_write_imm(&ctx,&user_param);
 		} else {
-			if(run_iter_lat_write(&ctx,&user_param)) {
-				fprintf(stderr,"Test exited with Error\n");
-				goto free_mem;
-			}
+			err = run_infinitely ?
+				run_iter_lat_write_infinitely(&ctx,&user_param) :
+				run_iter_lat_write(&ctx,&user_param);
 		}
 
-		user_param.test_type == ITERATIONS ? print_report_lat(&user_param) : print_report_lat_duration(&user_param);
+		if (err) {
+			if (run_infinitely)
+				fprintf(stderr," Error occurred while running infinitely! aborting ...\n");
+			else
+				fprintf(stderr,"Test exited with Error\n");
+			goto free_mem;
+		}
+
+		if (!run_infinitely)
+			user_param.test_type == ITERATIONS ? print_report_lat(&user_param) : print_report_lat_duration(&user_param);
 	}
 
-	if (user_param.output == FULL_VERBOSITY) {
+	/* An infinite run reports as it goes and has no summary footer. */
+	if (user_param.test_method != RUN_INFINITELY &&
+	    user_param.output == FULL_VERBOSITY) {
 		printf(RESULT_LINE);
 	}
 

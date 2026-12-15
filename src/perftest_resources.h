@@ -72,7 +72,16 @@
 #include <sys/socket.h>
 #include <netdb.h>
 #include <fcntl.h>
+#include <string.h>
+#include <errno.h>
 #include "perftest_parameters.h"
+
+#ifdef HAVE_CUDA
+/* Forward declaration for GPU validation context */
+struct ValidationContext;
+#endif
+
+#include "numa_loader.h"
 
 #define NUM_OF_RETRIES		(10)
 
@@ -88,6 +97,7 @@
 #define ATOMIC_SWAP_VALUE	(0)
 #define MIN_RNR_TIMER		(12)
 
+
 /* Space for GRH when we scatter the packet in UD. */
 #define PINGPONG_SEND_WRID	(60)
 #define PINGPONG_RDMA_WRID	(3)
@@ -102,15 +112,40 @@
 #define CLIENT_FD "/tmp/xrc_domain_client"
 #endif
 
+/* Vendors IDs */
+#define MLNX_VENDOR_ID 0x02c9
 
 #define NOTIFY_COMP_ERROR_SEND(wc,scnt,ccnt)                     											\
 	{ fprintf(stderr," Completion with error at client\n");      											\
-	  fprintf(stderr," Failed status %d: wr_id %d syndrom 0x%x\n",wc.status,(int) wc.wr_id,wc.vendor_err);	\
-	  fprintf(stderr, "scnt=%lu, ccnt=%lu\n",scnt, ccnt); }
+	  fprintf(stderr," Failed status-%s (%d): wr_id %d syndrom 0x%x\n",      								\
+	          ibv_wc_status_str(wc.status),wc.status,(int) wc.wr_id,wc.vendor_err);      					\
+	  fprintf(stderr," scnt=%lu, ccnt=%lu\n",scnt, ccnt); }
 
 #define NOTIFY_COMP_ERROR_RECV(wc,rcnt)                     											    \
 	{ fprintf(stderr," Completion with error at server\n");      											\
-	  fprintf(stderr," Failed status %d: wr_id %d syndrom 0x%x\n",wc.status,(int) wc.wr_id,wc.vendor_err);	\
+	  fprintf(stderr," Failed status-%s (%d): wr_id %d syndrom 0x%x\n",      								\
+	          ibv_wc_status_str(wc.status),wc.status,(int) wc.wr_id,wc.vendor_err);      					\
+	  fprintf(stderr," rcnt=%lu\n",rcnt); }
+
+#define NOTIFY_COMP_FLAGS_MISMATCH_SEND(wc,flag,scnt,ccnt)                     									\
+	{ fprintf(stderr," Completion with wc_flags mismatch at client\n");      									\
+	  fprintf(stderr," Failed wr_id %d flag: 0x%x (should contain 0x%x)\n", (int)wc.wr_id, wc.wc_flags, flag);	\
+	  fprintf(stderr, "scnt=%lu, ccnt=%lu\n",scnt, ccnt); }
+
+#define NOTIFY_COMP_FLAGS_MISMATCH_RECV(wc,flag,rcnt)                     										\
+	{ fprintf(stderr," Completion with wc_flags mismatch at server\n");      									\
+	  fprintf(stderr," Failed wr_id %d flag: 0x%x (should contain 0x%x)\n", (int)wc.wr_id, wc.wc_flags, flag);	\
+	  fprintf(stderr," rcnt=%lu\n",rcnt); }
+
+/* Peers older than this leave the immediate data value unset, so a receiver has
+ * nothing to compare against and must not verify its content. */
+#define MIN_VERSION_IMM_DATA_VERIFY (6.31)
+#define IMM_DATA_VERIFIABLE(user_param) \
+	(atof((user_param)->rem_version) >= MIN_VERSION_IMM_DATA_VERIFY)
+
+#define NOTIFY_COMP_IMM_MISMATCH_RECV(wc,expected,rcnt)                     									\
+	{ fprintf(stderr," Completion with immediate data mismatch at server\n");      								\
+	  fprintf(stderr," Failed wr_id %d immediate: 0x%x (should be 0x%x)\n", (int)wc.wr_id, be32toh(wc.imm_data), be32toh(expected));	\
 	  fprintf(stderr," rcnt=%lu\n",rcnt); }
 
 /* Macro to determine packet size in case of UD. The UD addition is for the GRH . */
@@ -145,6 +180,42 @@
 		_a > _b ? _a : _b; \
 	})
 
+#define MIN(a, b) \
+	({ \
+		typeof(a) _a = (a); \
+		typeof(b) _b = (b); \
+		_a < _b ? _a : _b; \
+	})
+
+/*
+ * Unique WR ID is of the following format:
+ * |7        6|5        4|3               0|
+ * +----------+----------+-----------------+
+ * | Reserved | QP Index |    WR Index     |
+ * +----------+----------+-----------------+
+ * WR Index: Index of WR in perftest wr arrays.
+ * QP Index: Perftest QP index (not QP num) on which the WR is sent or received.
+ */
+#define WR_INDEX_OFFSET		0
+#define WR_INDEX_MASK		0xFFFFFFFF
+#define WR_ID_QP_INDEX_OFFSET	32
+#define WR_ID_QP_INDEX_MASK	0xFFFF
+
+static inline uint32_t get_wr_index(uint64_t wr_id)
+{
+	return wr_id & WR_INDEX_MASK;
+}
+
+static inline uint16_t get_wr_id_qp_index(uint64_t wr_id)
+{
+	return (wr_id >> WR_ID_QP_INDEX_OFFSET) & WR_ID_QP_INDEX_MASK;
+}
+
+static inline uint64_t build_wr_id(uint32_t wr_index, uint16_t qp_index)
+{
+	return ((uint64_t)wr_index) | ((uint64_t)qp_index << WR_ID_QP_INDEX_OFFSET);
+}
+
 /******************************************************************************
  * Perftest resources Structures and data types.
  ******************************************************************************/
@@ -168,6 +239,28 @@ struct cma {
 	int disconnects_left;
 };
 
+/* Dynamic CQE polling configuration */
+struct dyn_cqe_poll_config {
+	uint16_t min;
+	uint16_t max;
+	uint16_t stabilize;
+	double threshold;
+};
+
+/* Dynamic CQE polling state */
+struct dyn_poll_state {
+	uint16_t curr_size;
+	int stable_iters;
+	int last_ne;
+};
+
+/* Helper structure to hold dynamic polling context */
+struct dyn_poll_ctx {
+	struct dyn_cqe_poll_config config;
+	struct dyn_poll_state state;
+	int stabilization_iters;
+};
+
 struct pingpong_context {
 	struct cma cma_master;
 	struct rdma_event_channel		*cm_channel;
@@ -175,8 +268,11 @@ struct pingpong_context {
 	struct rdma_cm_id			*cm_id;
 	struct ibv_context			*context;
 	#ifdef HAVE_AES_XTS
-	struct mlx5dv_mkey			**mkey;
 	struct mlx5dv_dek			**dek;
+	#endif
+	#ifdef HAVE_SIG_OFFLOAD
+	struct mlx5dv_sig_block_domain *domain;
+	struct mlx5dv_sig_t10dif *t10dif_sig;
 	#endif
 	struct ibv_comp_channel			*recv_channel;
 	struct ibv_comp_channel			*send_channel;
@@ -186,6 +282,7 @@ struct pingpong_context {
 	#endif
 	struct ibv_pd				*pad;
 	struct ibv_mr				**mr;
+	uint64_t				*mr_addr_offset;	/* Per MR: MR address minus buffer address (--mr_iova) */
 	struct ibv_mr				*null_mr;
 	struct ibv_cq				*send_cq;
 	struct ibv_cq				*recv_cq;
@@ -194,15 +291,17 @@ struct pingpong_context {
 	struct ibv_qp				**qp;
 	#ifdef HAVE_IBV_WR_API
 	struct ibv_qp_ex			**qpx;
-	#ifdef HAVE_MLX5DV
-	struct mlx5dv_qp_ex			**dv_qp;
-	#endif
 	int (*new_post_send_work_request_func_pointer) (struct pingpong_context *ctx, int index,
 		struct perftest_parameters *user_param);
+	#endif
+	#ifdef HAVE_MLX5DV
+	struct mlx5dv_mkey			**mkey;
+	struct mlx5dv_qp_ex			**dv_qp;
 	#endif
 	struct ibv_srq				*srq;
 	struct ibv_sge				*sge_list;
 	struct ibv_sge				*recv_sge_list;
+	struct ibv_sge				*atomic_sge_list;
 	struct ibv_send_wr			*wr;
 	struct ibv_recv_wr			*rwr;
 	uint64_t				size;
@@ -228,13 +327,41 @@ struct pingpong_context {
 	int                                     credit_cnt;
 	int					cache_line_size;
 	int					cycle_buffer;
-	int					rposted;
+	int					rposted; /* Initial receive WRs per active QP */
+	int					active_recv_qps; /* 0: no ownership policy */
 	#ifdef HAVE_XRCD
 	struct ibv_xrcd				*xrc_domain;
 	int 					fd;
 	#endif
 	struct memory_ctx			*memory;
+	#ifdef HAVE_REG_MR_EX
+	struct ibv_dmah				*dmah;
+	#endif
+	uint64_t					payload_size;
+	int					*current_send_buffer_offset;
+	int					*current_remote_recv_offset;
+	uint64_t				tail_markers_offset;    /* Offset to tail markers (64-byte aligned) */
+	uint64_t				recv_slots_offset;      /* Offset to recv slots (64-byte aligned) */
+	uint64_t				atomic_returns_offset;  /* Offset to atomic return values area (64-byte aligned) */
+	#ifdef HAVE_CC_UNPROTECTED_ALLOC
+	struct ibv_buf				**ibv_buf;
+	#endif
+	/* Synchronous validation: fill seed and the receiver reference buffer */
+	uint32_t	 			data_validation_hint;
+	void					**validation_buf;
 };
+
+/* Translate a pointer into buffer mr_index to the address used in WRs and
+ * advertised to the peer. Differs from the pointer only with --mr_iova.
+ */
+static inline uint64_t buf_to_mr_addr(struct pingpong_context *ctx, int mr_index, const void *ptr)
+{
+	uint64_t addr = (uintptr_t)ptr;
+
+	if (ctx->mr_addr_offset)
+		addr += ctx->mr_addr_offset[mr_index];
+	return addr;
+}
 
  struct pingpong_dest {
 	int 				lid;
@@ -243,6 +370,7 @@ struct pingpong_context {
 	int 				psn;
 	unsigned			rkey;
 	unsigned long long		vaddr;
+	unsigned long long		tail_markers_vaddr;
 	union ibv_gid			gid;
 	unsigned			srqn;
 	int				gid_index;
@@ -295,6 +423,20 @@ int sockaddr_set_port(struct sockaddr *sin,int port);
  * Return Value : the device or NULL in case of failure.
  */
 struct ibv_device* ctx_find_dev(char **ib_devname);
+
+/* set_process_affinity
+ *
+ * Description : Set the affinity to specific CPU cores or NUMA node.
+ *               Sets user_param->current_numa to the NUMA node we bound to.
+ *
+ * Parameters :
+ *
+ *	dev_path    - The path to the device (for auto-detect).
+ *	user_param  - the perftest parameters.
+ *
+ * Return Value : SUCCESS, FAILURE.
+ */
+int set_process_affinity(const char *dev_path, struct perftest_parameters *user_param);
 
 /* ctx_open_device
  *
@@ -504,6 +646,42 @@ void ctx_set_send_reg_wqes(struct pingpong_context *ctx,
 					   struct perftest_parameters *user_param,
 					   struct pingpong_dest *rem_dest);
 
+					   /* ctx_set_send_wqes_data_val_write.
+ *
+ * Description :
+ *
+ *  Prepare send work request templates for WRITE data validation.
+ *  Sets up Data WR (RDMA WRITE) and Atomic WR (FETCH_AND_ADD).
+ *
+ * Parameters :
+ *
+ *  ctx        - Test Context.
+ *  user_param - user_parameters struct for this test.
+ *  rem_dest   - pingpong_dest struct of the remote side.
+ *
+ */
+void ctx_set_send_wqes_data_val_write(struct pingpong_context *ctx,
+	struct perftest_parameters *user_param,
+	struct pingpong_dest *rem_dest);
+
+/* ctx_set_send_wqes_data_val_read.
+*
+* Description :
+*
+*  Prepare send work request templates for READ data validation.
+*  Sets up Data WR (RDMA READ) and Atomic WR (FETCH_AND_ADD).
+*
+* Parameters :
+*
+*  ctx        - Test Context.
+*  user_param - user_parameters struct for this test.
+*  rem_dest   - pingpong_dest struct of the remote side.
+*
+*/
+void ctx_set_send_wqes_data_val_read(struct pingpong_context *ctx,
+   struct perftest_parameters *user_param,
+   struct pingpong_dest *rem_dest);
+
 /* ctx_set_send_wqes.
  *
  * Description :
@@ -574,6 +752,22 @@ int ctx_alloc_credit(struct pingpong_context *ctx,
 int ctx_set_credit_wqes(struct pingpong_context *ctx,
 				struct perftest_parameters *user_param,
 				struct pingpong_dest *rem_dest);
+
+/* validate_data
+ *
+ * Description :
+ *
+ * Data validation thread function that runs in parallel with the main test.
+ * Validates received data against sent buffers continuously.
+ *
+ * Parameters :
+ *
+ *	arg - Pointer to pingpong_context (passed as void* for pthread)
+ *
+ * Return Value : NULL
+ */
+ void* validate_data(void* arg);
+
 /* run_iter_bw.
  *
  * Description :
@@ -587,6 +781,7 @@ int ctx_set_credit_wqes(struct pingpong_context *ctx,
  *
  */
 int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_param);
+int run_iter_bw_dv(struct pingpong_context *ctx,struct perftest_parameters *user_param);
 
 /* run_iter_bw_infinitely
  *
@@ -669,6 +864,32 @@ int run_iter_lat_write(struct pingpong_context *ctx,struct perftest_parameters *
  *	user_param  - user_parameters struct for this test.
  */
 int run_iter_lat_write_imm(struct pingpong_context *ctx,struct perftest_parameters *user_param);
+
+/* run_iter_lat_write_infinitely
+ *
+ * Description :
+ *
+ *  Runs WRITE latency indefinitely, reporting every duration interval.
+ *
+ * Parameters :
+ *
+ *	ctx         - Test Context.
+ *	user_param  - user_parameters struct for this test.
+ */
+int run_iter_lat_write_infinitely(struct pingpong_context *ctx,struct perftest_parameters *user_param);
+
+/* run_iter_lat_write_imm_infinitely
+ *
+ * Description :
+ *
+ *  Runs WRITE_IMM latency indefinitely, reporting every duration interval.
+ *
+ * Parameters :
+ *
+ *	ctx         - Test Context.
+ *	user_param  - user_parameters struct for this test.
+ */
+int run_iter_lat_write_imm_infinitely(struct pingpong_context *ctx,struct perftest_parameters *user_param);
 
 /* run_iter_lat
  *
@@ -804,7 +1025,8 @@ static __inline int ctx_notify_send_recv_events(struct pingpong_context *ctx)
 	if (select(MAX(ctx->recv_channel->fd,
 		       ctx->send_channel->fd) + 1,
 		   &rfds, NULL, NULL, NULL) == -1) {
-		fprintf(stderr, "Failed to get completion events\n");
+		fprintf(stderr, "Failed to get completion events: %s\n",
+			strerror(errno));
 		return FAILURE;
 	}
 
@@ -918,6 +1140,23 @@ int create_single_mr(struct pingpong_context *ctx,
 int create_mr(struct pingpong_context *ctx,
 		struct perftest_parameters *user_param);
 
+/* create_data_validation_reference_buffer
+ *
+ * Description :
+ *
+ *	Creates a memory buffer to be used for data validation scenarios.
+ *	Takes into consideration all user parameters and test type.
+ *
+ *	Parameters :
+ *			ctx - Resources sructure.
+ *			user_param - the perftest parameters.
+ *
+ * Return Value : SUCCESS, FAILURE.
+ *
+ */
+int create_data_validation_reference_buffer(struct pingpong_context *ctx,
+	struct perftest_parameters *user_param);
+
 /* alloc_hugapage_region
  *
  * Description :
@@ -958,13 +1197,14 @@ int run_iter_fs(struct pingpong_context *ctx, struct perftest_parameters *user_p
 *    ctx - Application contexts.
 *    user_param - User parameters from the parser.
 *    hints - RDMA address information.
+*    retry - Whether this is a retry attempt.
 *
 * Return value:
 *    rc - On success: SUCCESS(0), on failure: FAILURE(1).
 *
 */
 int rdma_cm_allocate_nodes(struct pingpong_context *ctx,
-	struct perftest_parameters *user_param, struct rdma_addrinfo *hints);
+	struct perftest_parameters *user_param, struct rdma_addrinfo *hints, bool retry);
 
 /* rdma_cm_destroy_qps:
 *
@@ -1004,6 +1244,22 @@ void rdma_cm_destroy_qps(struct pingpong_context *ctx,
 int rdma_cm_destroy_cma(struct pingpong_context *ctx,
 	struct perftest_parameters *user_param);
 
+/* rdma_cm_destroy_master:
+*
+* Description:
+*
+*    Cleans up the core global resources for RDMA CM.
+*    Frees the event channel, address information, and nodes array.
+*
+* Parameters:
+*
+*    ctx - Application contexts.
+*
+* Return value:
+*    None.
+*/
+void rdma_cm_destroy_master(struct pingpong_context *ctx);
+
 /* error_handler:
 *
 * Description:
@@ -1022,5 +1278,16 @@ int rdma_cm_destroy_cma(struct pingpong_context *ctx,
 int error_handler(char *error_message);
 
 void check_bf_support(struct pingpong_context *ctx);
+
+/* Data validation helpers */
+int data_validation_init(struct pingpong_context *ctx,
+	struct perftest_parameters *user_param);
+int data_validation_start(struct pingpong_context *ctx,
+	 struct perftest_parameters *user_param,
+	 const char *role);
+int data_validation_stop_and_report(struct pingpong_context *ctx,
+			   struct perftest_parameters *user_param,
+			   const char *role);
+void data_validation_destroy(struct pingpong_context *ctx);
 
 #endif /* PERFTEST_RESOURCES_H */

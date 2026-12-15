@@ -42,6 +42,7 @@ http://www.openib.org.
 git clone <URL>, In our situation its --> git clone https://github.com/linux-rdma/perftest.git
 
 -After cloning, Follow this commands:
+  Note: For CUDA support, refer to the "GPUDirect usage" section under "Special feature detailed explanation in tests" below.
 
 -cd perftest/
 
@@ -87,6 +88,12 @@ git clone <URL>, In our situation its --> git clone https://github.com/linux-rdm
   Use the -D flag to instruct the test to run for the specified number of seconds.
   The --run_infinitely flag instructs the program to run until interrupted by
   the user, and print the measured bandwidth every 5 seconds. 
+
+- ib_write_lat accepts --run_infinitely for WRITE and WRITE_IMM. Every -D
+  seconds (5 by default), it prints interval latency and transaction rate to
+  stdout from a separate thread. There is no final report and --out_json is
+  unsupported. Ctrl-C stops only the local endpoint, so stop the peer
+  separately.
 
 - The "-H" option in latency benchmarks dumps a histogram of the results.
   See xgraph, ygraph, r-base (http://www.r-project.org/), PSPP, or other 
@@ -187,6 +194,7 @@ Options for BW tests:
       --recv_post_list=<list size>	Post list of receive WQEs of <list size> size (instead of single post)
   -q, --qp=<num of qp's>		Num of QPs running in the process (default: 1)
       --run_infinitely			Run test until interrupted by user, print results every 5 seconds
+					(BW tests, and ib_write_lat with the WRITE or WRITE_IMM verb)
 
 SEND tests (ib_send_lat or ib_send_bw) flags: 
 ---------------------------------------------
@@ -244,12 +252,34 @@ Special feature detailed explanation in tests:
      "-M" flag allows you to choose the multicast group address.
 
   4. GPUDirect usage:
-     To utilize GPUDirect feature, perftest should be compiled as:
-     ./autogen.sh && ./configure CUDA_H_PATH=<path to cuda.h> && make -j, e.g.:
+     As of perftest release 25.07 the build system automatically
+     detects the location of cuda.h. Passing CUDA_H_PATH to the configure
+     script is therefore no longer required. The variable is still accepted
+     for backward-compatibility but its usage is not recommended.
+     The variable will depracted in the 25.10 release.
+
+     For perftest releases earlier than 25.07 you must still provide the path to
+     cuda.h explicitly during configuration, for example:
      ./autogen.sh && ./configure CUDA_H_PATH=/usr/local/cuda/include/cuda.h && make -j
 
      Thus --use_cuda=<gpu_index> flag will be available to add to a command line:
      ./ib_write_bw -d ib_dev --use_cuda=<gpu index> -a
+
+     MUSA (Moore Threads Support) GPUDirect support follows the same dynamic
+     loading model as CUDA. If musa.h is not installed in
+     /usr/local/musa/include, pass MUSA_H_PATH to configure:
+     ./autogen.sh && ./configure MUSA_H_PATH=/usr/local/musa/include/musa.h && make -j
+
+     Thus --use_musa=<gpu_index> flag will be available to add to a command line:
+     ./ib_write_bw -d ib_dev --use_musa=<gpu index> --use_musa_dmabuf -a
+     MUSA device-memory ib_write_lat tests must use --write_with_imm explicitly
+     because plain RDMA WRITE latency requires CPU polling of the destination
+     buffer, which is not valid for MUSA device memory.
+
+     If the CUDA libraries are not installed in a standard system path,
+     set the LDFLAGS environment variable before building so the linker
+     can locate them. For example:
+       export LDFLAGS="-L/path/to/your/cuda/lib $LDFLAGS"
 
     CUDA DMA-BUF requierments:
         1) CUDA Toolkit 11.7 or later.
@@ -262,10 +292,16 @@ Special feature detailed explanation in tests:
             2- export LIBRARY_PATH.
               e.g: export LIBRARY_PATH=/usr/local/cuda/lib64:$LIBRARY_PATH
           perform compilation as decribe in the begining of section 4 (GPUDirect usage).
+      
+     To use dma-buf, along with use_cuda , use_cuda_dmabuf flag should be used.
+     e.g: ib_send_bw -d mlx5_0 --use_cuda=0 --use_cuda_dmabuf
 
     CUDA Runtime API support:
       To use the --gpu_touch option in Perftest, you must build Perftest with support for the CUDA Runtime API (libcudart).
       Run the configure script with the following flags:
+      ./configure --enable-cudart
+
+      For releases earlier than 25.07:
       ./configure CUDA_H_PATH=/usr/local/cuda/include/cuda.h --enable-cudart
 
       Note: Ensure that your NVIDIA CUDA Compiler (nvcc) version is compatible with your GCC version. Incompatibility between nvcc and gcc can cause build or runtime issues.
@@ -344,6 +380,203 @@ Special feature detailed explanation in tests:
           2) The feature available for ib_write_bw, ib_read_bw, ib_send_bw, ib_read_lat and ib_send_lat.
           3) 0 size pattern is not allow.
 
+  7. CPU/NUMA Affinity (--pin_cores, --numa_node, --disable_numa)
+        Perftest automatically detects the NUMA node of the IB device and binds
+        the benchmark thread and memory allocations to that node. This ensures
+        CPU, memory buffers, and NIC are co-located, eliminating cross-node
+        memory access penalties. The active NUMA node is reported in the test
+        output header.
+
+      Behavior:
+          - By default, perftest reads the NIC's NUMA node from sysfs and binds
+            to it automatically. No flags needed.
+          - If the NIC's NUMA node cannot be determined, perftest continues without binding.
+          - Use --pin_cores to pin to specific CPU core(s) instead.
+          - Use --numa_node to bind to a specific NUMA node instead.
+          - Use --disable_numa to disable automatic NUMA binding entirely,
+            restoring the original behavior (OS scheduler decides placement).
+          - --numa_node is mutually exclusive with both --pin_cores and
+            --disable_numa (rejected at parse time).
+          - Perftest respects pre-existing CPU affinity set by external tools
+            (e.g. taskset or numactl). If an external restriction is detected,
+            automatic NUMA binding is skipped. Passing --pin_cores or
+            --numa_node explicitly overrides any external binding.
+
+      Requirements:
+          - --numa_node and automatic detection require libnuma.
+          - --pin_cores works on any Linux system.
+          - Not supported for raw Ethernet benchmarks.
+
+      Command-line Examples:
+
+          # Automatic NUMA binding (default, no flags needed)
+          Server: ./ib_write_bw -d mlx5_0
+          Client: ./ib_write_bw -d mlx5_0 <server_ip>
+
+          # Pin to specific CPU core
+          Server: ./ib_write_bw --pin_cores=5 -d mlx5_0
+          Client: ./ib_write_bw --pin_cores=5 -d mlx5_0 <server_ip>
+
+          # Pin to a range of cores
+          Server: ./ib_write_bw --pin_cores=0-3,8 -d mlx5_0
+          Client: ./ib_write_bw --pin_cores=0-3,8 -d mlx5_0 <server_ip>
+
+          # Bind to NUMA node 1
+          Server: ./ib_write_bw --numa_node=1 -d mlx5_0
+          Client: ./ib_write_bw --numa_node=1 -d mlx5_0 <server_ip>
+
+          # External tool respected automatically (no perftest flag needed)
+          Server: numactl --cpunodebind=1 ./ib_write_bw -d mlx5_0
+          Client: numactl --cpunodebind=1 ./ib_write_bw -d mlx5_0 <server_ip>
+
+          # Explicitly disable NUMA binding
+          Server: ./ib_write_bw --disable_numa -d mlx5_0
+          Client: ./ib_write_bw --disable_numa -d mlx5_0 <server_ip>
+
+  8. Data Validation (--data_validation)
+          Real-time validation of RDMA data transfers during ib_write_bw and ib_read_bw.
+          The receiver verifies that every byte matches the expected pattern, detecting
+          corruption, DMA races, and stale data during RDMA WRITE or READ operations.
+
+      Supported memory backends:
+          - Host memory: Uses SIMD-accelerated validators (AVX-512, AVX2, SSE4.2,
+            or ARM NEON, selected at compile time). Multiple NUMA-aware validator
+            threads poll markers and scan data in parallel.
+          - GPU memory (--use_cuda): Uses a CUDA kernel plugin (libperftest_kernels.so)
+            that is auto-detected and built when the CUDA Toolkit is present.
+            Use --disable-cudart at configure time to skip it explicitly.
+
+      Build:
+          - Host validation is always built (no extra dependencies).
+          - Host SIMD support is selected when perftest is configured and built.
+            If a binary built on an AVX2-capable system is run on a system that
+            lacks AVX2 but supports SSE4.2, host --data_validation may be
+            unavailable. Rebuild perftest on the target system so configure can
+            select the supported SSE4.2 validation path.
+          - GPU validation is auto-detected: if cuda.h and libcudart are found,
+            configure builds libperftest_kernels.so automatically.
+          - Runtime: perftest loads the GPU plugin via dlopen — binaries run on
+            systems without CUDA.
+
+      Requirements:
+          - Host memory or --use_cuda
+          - RC connection type (uses RDMA FETCH_AND_ADD for signaling)
+          - Bandwidth tests only (ib_write_bw, ib_read_bw)
+          - tx_depth >= 32 (-t), must be the same on both sides
+          - HW with SIMD support (AVX2/NEON/SSE42)
+
+      Memory Layout:
+          The feature allocates a unified validation buffer:
+
+          Total = 3 * payload_size                                 (pattern buffers)
+                + num_qps * chunks_per_qp * 8                     (tail markers)
+                + num_qps * chunks_per_qp * chunk_size * payload   (receive slots)
+                + num_qps * chunks_per_qp * 8                     (atomic returns, READ mode)
+
+          chunk_size and chunks_per_qp are derived automatically from tx_depth.
+
+      Performance Notes:
+          - Some bandwidth degradation is expected when data validation is enabled,
+            particularly in READ mode, due to overhead inherent from the feature design.
+            Configuring 2MB or 1GB huge pages on the system will improve bandwidth
+            in most of these cases by reducing TLB pressure.
+            For example, to allocate huge pages (2MB) on your system, run:
+              echo 2048 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+
+          - ARM-based servers may experience lower bandwidth with data validation
+            enabled; improvements are planned for upcoming versions.
+          - Unaligned payload sizes (not a power of 2 or not a multiple of the
+            cache line) may cause minor bandwidth degradations.
+          - Running multiple perftest processes simultaneously (multi-stream) may
+            reduce validation rate and throughput. Validator threads and/or CUDA
+            kernels from different processes can compete for the same CPU cores,
+            GPU, memory bandwidth, and PCIe resources. If validation falls behind
+            the sender, some completed chunks may be reported as skipped or stale
+            validation work; this reduces validation coverage and can affect the
+            reliability of correctness results. For best correctness coverage and
+            stable performance, avoid sharing the same CPU/GPU resources between
+            concurrent data-validation runs.
+
+      Command-line Examples:
+
+          # Host memory WRITE validation
+          Server: ./ib_write_bw -d mlx5_0 --data_validation -t 128
+          Client: ./ib_write_bw -d mlx5_0 --data_validation -t 128 <server_ip>
+
+          # Host memory READ validation with multiple QPs
+          Server: ./ib_read_bw -d mlx5_0 --data_validation -t 128 -q 4
+          Client: ./ib_read_bw -d mlx5_0 --data_validation -t 128 -q 4 <server_ip>
+
+          # Bidirectional WRITE validation
+          Server: ./ib_write_bw -d mlx5_0 --data_validation -t 128 -b
+          Client: ./ib_write_bw -d mlx5_0 --data_validation -t 128 -b <server_ip>
+
+          # GPU memory WRITE validation
+          Server: ./ib_write_bw -d mlx5_0 --use_cuda=0 --data_validation -t 128
+          Client: ./ib_write_bw -d mlx5_0 --use_cuda=0 --data_validation -t 128 <server_ip>
+
+          # MR with 4GB MTT pages: a >4GB MR on 1GB huge pages, registered at an
+          # IOVA that is 4GB but not 8GB aligned (needs a translating IOMMU and a
+          # device that supports MTT pages above 2GB)
+          Server: ./ib_write_bw -d mlx5_0 --data_validation -s 500000000 -n 100 --mr_iova=0x100000000
+          Client: ./ib_write_bw -d mlx5_0 --data_validation -s 500000000 -n 100 --mr_iova=0x100000000 <server_ip>
+
+          # With debug output (shows per-thread stats, marker distribution, SIMD path)
+          Server: ./ib_write_bw -d mlx5_0 --data_validation --data_validation_debug -t 128
+          Client: ./ib_write_bw -d mlx5_0 --data_validation --data_validation_debug -t 128 <server_ip>
+
+      Incompatible Options:
+          --data_validation cannot be used with:
+            - -a (run all sizes)
+            - --post_list > 1
+            - --run_infinitely
+            - --mr_per_qp
+            - --gpu_touch
+            - --use-null-mr
+            - --payload_file_path (payload modification)
+            - Non-RC connection types
+
+      Troubleshooting:
+
+          Problem: "Failed to load kernel plugin library" (GPU mode only)
+          Solution: Ensure libperftest_kernels.so is in a standard library path
+                    (/usr/lib, /usr/local/lib) or set LD_LIBRARY_PATH.
+
+          Problem: "Failed to create validation context"
+          Solution: For GPU — ensure CUDA is initialized and the GPU has enough memory.
+                    For host — check that the buffer allocation succeeded (memory pressure).
+
+      Output Counters:
+          When validation completes, a summary line is printed. If any notable events
+          occurred during the run, they appear in brackets after the byte count.
+          Use --data_validation_debug for a detailed per-thread breakdown.
+
+          errors   - Actual data corruption detected. The received data did not match
+                     what was expected. Any non-zero value means something went wrong
+                     with the RDMA transfer. The location and byte values of the first
+                     error are reported.
+
+          races    - The checker found a temporary mismatch because new data arrived
+                     while the previous data was still being verified. This is expected
+                     under normal operation and does not indicate corruption.
+
+          skips    - Some data chunks completed faster than the checker could verify
+                     them, so they were skipped. This is normal under high throughput
+                     and does not indicate errors — it simply means the transfer rate
+                     exceeded the verification rate.
+
+          retries  - A brief inconsistency was detected at the tail end of a data
+                     chunk, but a quick re-check confirmed the data was correct.
+                     This happens because the network adapter writes data over PCIe
+                     in order, so the tail marker may arrive before the last payload
+                     bytes are fully flushed to host memory. The checker detects this
+                     and retries automatically. Not an error.
+
+          In summary: only "errors" indicates a real problem. The races, skips, and
+          retries counters are informational and reflect normal behavior at high speed.
+
+          Example output:
+              VALIDATION: PASSED - 12500 chunks, 102400000 bytes [races=3, retries=7, skips=42]
 
 ===============================================================================
 7. Known Issues

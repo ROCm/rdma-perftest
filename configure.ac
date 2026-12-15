@@ -29,7 +29,7 @@
 # SOFTWARE.
 dnl Process this file with autoconf to produce a configure script.
 
-AC_INIT([perftest],[6.25],[linux-rdma@vger.kernel.org])
+AC_INIT([perftest],[6.31],[linux-rdma@vger.kernel.org])
 AC_CONFIG_HEADERS([config.h])
 AC_CONFIG_AUX_DIR([config])
 AC_CONFIG_MACRO_DIR([m4])
@@ -41,12 +41,14 @@ AC_SUBST(MINOR_VERSION)
 
 AC_ARG_VAR(HAVE_OPENCL, opencl support)
 AC_ARG_VAR(CUDA_H_PATH, help-string)
+AC_ARG_VAR(SUPA_H_PATH, help-string)
+AC_ARG_VAR(MUSA_H_PATH, help-string)
 AC_ARG_ENABLE([cudart],
               [AS_HELP_STRING([--enable-cudart],
-                              [Enable CUDA runtime support])
+                              [Enable CUDA runtime support (default: auto-detect)])
               ],
               [],
-              [enable_cudart=no])
+              [enable_cudart=check])
 AC_ARG_VAR(RANLIB, ranlib tool)
 
 AC_ARG_ENABLE([ibv_wr_api],
@@ -57,6 +59,19 @@ AS_IF([test "x$enable_ibv_wr_api" = "xno"],
       [USE_IBV_WR_API=no],
         [USE_IBV_WR_API=yes])
 
+AC_ARG_ENABLE([cq_ex],
+	[AS_HELP_STRING([--disable-cq_ex],
+	[Disable cq ex API])])
+
+AS_IF([test "x$enable_cq_ex" = "xno"],
+      [USE_CQ_EX=no],
+        [USE_CQ_EX=yes])
+
+AC_ARG_ENABLE([num_sge_zero],
+  [AS_HELP_STRING([--enable-num_sge_zero], [Allows using num_sge=0 with RDMA Write With IMM verb])],
+  [AC_DEFINE([HAVE_NUM_SGE_ZERO], [1], [Use num_sge=0 with RDMA Write With IMM])],
+  [])
+	
 AC_PREFIX_DEFAULT("/usr")
 
 AC_PROG_CC
@@ -73,8 +88,31 @@ AC_CHECK_LIB([ibumad], [umad_init], [LIBUMAD=-libumad], AC_MSG_ERROR([libibumad 
 AC_CHECK_LIB([m], [log], [LIBMATH=-lm], AC_MSG_ERROR([libm not found]))
 
 AC_CHECK_LIB([ibverbs], [ibv_reg_dmabuf_mr], [HAVE_REG_DMABUF_MR=yes], [HAVE_REG_DMABUF_MR=no])
-if test $HAVE_REG_DMABUF_MR = yes; then
+if test "x$HAVE_REG_DMABUF_MR" = "xyes"; then
 	AC_DEFINE([HAVE_REG_DMABUF_MR], [1], [Enable HAVE_REG_DMABUF_MR])
+fi
+
+AC_CHECK_HEADERS([linux/dma-heap.h], [HAVE_DMA_HEAP=yes], [HAVE_DMA_HEAP=no])
+if test "x$HAVE_REG_DMABUF_MR" = "xyes" && test "x$HAVE_DMA_HEAP" = "xyes"; then
+	HAVE_SYSTEM_DMABUF=yes
+	AC_DEFINE([HAVE_SYSTEM_DMABUF], [1], [Enable system DMA-BUF memory])
+else
+	HAVE_SYSTEM_DMABUF=no
+fi
+AM_CONDITIONAL([SYSTEM_DMABUF], [test "x$HAVE_SYSTEM_DMABUF" = "xyes"])
+
+AC_CHECK_LIB([ibverbs], [ibv_dm_export_dmabuf_fd], [HAVE_IB_DM_DMABUF=yes], [HAVE_IB_DM_DMABUF=no])
+AM_CONDITIONAL([IB_DM_DMABUF], [test "x$HAVE_IB_DM_DMABUF" = "xyes"])
+if test "x$HAVE_IB_DM_DMABUF" = "xyes"; then
+	AC_DEFINE([HAVE_IB_DM_DMABUF], [1], [Enable IB DM DMABUF export])
+fi
+
+AC_TRY_LINK([#include <infiniband/verbs.h>],
+	[int x = IBV_PARENT_DOMAIN_INIT_ATTR_ALLOW_CC_UNPROTECTED_ALLOC;],
+	[HAVE_CC_UNPROTECTED_ALLOC=yes], [HAVE_CC_UNPROTECTED_ALLOC=no])
+AM_CONDITIONAL([HAVE_CC_UNPROTECTED_ALLOC], [test "x$HAVE_CC_UNPROTECTED_ALLOC" = "xyes"])
+if test $HAVE_CC_UNPROTECTED_ALLOC = yes; then
+	AC_DEFINE([HAVE_CC_UNPROTECTED_ALLOC], [1], [Enable CoCo unprotected allocation support])
 fi
 
 AC_TRY_LINK([#include <infiniband/verbs.h>],
@@ -202,6 +240,15 @@ if [test $HAVE_AES_XTS = yes] && [test $HAVE_MLX5DV = yes];  then
             AC_DEFINE([HAVE_AES_XTS], [1], [Have AES XTS support])
 fi
 
+AC_TRY_LINK([
+#include <infiniband/mlx5dv.h>],
+        [int x = MLX5DV_CONTEXT_MASK_SIGNATURE_OFFLOAD;],[HAVE_SIG_OFFLOAD=yes], [HAVE_SIG_OFFLOAD=no])
+AM_CONDITIONAL([HAVE_SIG_OFFLOAD],[test "x$HAVE_SIG_OFFLOAD" = "xyes"])
+HAVE_SIG_OFFLOAD=no
+if [test $HAVE_SIG_OFFLOAD = yes] && [test $HAVE_MLX5DV = yes];  then
+            AC_DEFINE([HAVE_SIG_OFFLOAD], [1], [Have signutre offload support])
+fi
+
 AC_TRY_LINK([#include <infiniband/verbs.h>],
         [int c = IBV_GID_TYPE_ROCE_V1;],[HAVE_GID_TYPE_DECLARED=yes], [HAVE_GID_TYPE_DECLARED=no])
 AM_CONDITIONAL([HAVE_GID_TYPE_DECLARED],[test "x$HAVE_GID_TYPE_DECLARED" = "xyes"])
@@ -264,10 +311,10 @@ AC_ARG_ENABLE([rocm],
 
 AC_ARG_ENABLE([rocm_dmabuf],
               [AS_HELP_STRING([--enable-rocm-dmabuf],
-                              [Enable ROCm DMABUF feature])
+                              [Enable ROCm DMABUF feature (default: auto-detect when ROCm is enabled)])
               ],
               [],
-              [enable_rocm_dmabuf=no])
+              [enable_rocm_dmabuf=check])
 
 AC_ARG_WITH([rocm],
             [AS_HELP_STRING([--with-rocm=@<:@ROCm installation path@:>@],
@@ -279,6 +326,9 @@ AC_ARG_WITH([rocm],
                       LDFLAGS="-L$with_rocm/lib64 -Wl,-rpath=$with_rocm/lib64 -L$with_rocm/lib -Wl,-rpath=$with_rocm/lib -lamdhip64 -lhsa-runtime64 $LDFLAGS"])
             ])
 
+rocm_kernels=no
+ROCM_OFFLOAD_ARCH=
+
 AS_IF([test "x$enable_rocm" = xyes], [
        AC_DEFINE([__HIP_PLATFORM_AMD__], [1], [Enable ROCm])
        AC_CHECK_HEADERS([hip/hip_runtime_api.h], [],
@@ -288,9 +338,61 @@ AS_IF([test "x$enable_rocm" = xyes], [
        AC_SEARCH_LIBS([hipFree], [amdhip64], [],
                       [AC_MSG_ERROR([cannot link with -lamdhip64])])
        AC_DEFINE([HAVE_ROCM], [1], [Enable ROCm])
+       dnl HIP validation kernels are optional: without hipcc the ROCm
+       dnl validator falls back to staging the buffer through host memory,
+       dnl which is slower but needs no device compiler.
+       dnl --with-rocm names an installation whose tools need not be on
+       dnl PATH, so look in its bin directory first.
+       AS_CASE([$with_rocm],
+               [yes|no|''], [rocm_tool_path="$PATH"],
+               [rocm_tool_path="$with_rocm/bin$PATH_SEPARATOR$PATH"])
+       AC_PATH_TOOL([HIPCC], [hipcc], [no], [$rocm_tool_path])
+       dnl Which GPU the kernels are compiled for. hipcc's default target is
+       dnl whatever the *build* host reports, which is wrong whenever perftest
+       dnl is cross-built or built in a VM for an emulated device -- the
+       dnl symptom is "device kernel image is invalid" at launch, long after a
+       dnl clean build. Ask the runtime, and let a caller override.
+       AC_ARG_WITH([rocm-arch],
+                   [AS_HELP_STRING([--with-rocm-arch=ARCH],
+                                   [GPU arch for HIP kernels (default: ask rocm_agent_enumerator; --without-rocm-arch leaves it to hipcc)])],
+                   [],
+                   [with_rocm_arch=yes])
+       AS_CASE([$with_rocm_arch],
+               [no], [],
+               [yes], [AC_PATH_PROG([ROCM_AGENT_ENUMERATOR], [rocm_agent_enumerator], [], [$rocm_tool_path])
+                       AS_IF([test "x$ROCM_AGENT_ENUMERATOR" != "x"],
+                             [ROCM_OFFLOAD_ARCH=`"$ROCM_AGENT_ENUMERATOR" 2>/dev/null | grep -v '^gfx000$' | head -1`])],
+               [ROCM_OFFLOAD_ARCH="$with_rocm_arch"])
+       AS_IF([test "x$with_rocm_arch" = "xno"],
+             [AC_MSG_NOTICE([HIP kernels will use hipcc's default target])],
+             [test "x$ROCM_OFFLOAD_ARCH" = "x"],
+             [AC_MSG_WARN([no GPU arch detected; HIP kernels will use hipcc's default])],
+             [AC_MSG_NOTICE([HIP kernels target $ROCM_OFFLOAD_ARCH])])
+       AC_SUBST([ROCM_OFFLOAD_ARCH])
+       AS_IF([test "x$HIPCC" != "xno"],
+             [AC_DEFINE([HAVE_ROCM_KERNELS], [1], [HIP validation kernels])
+              rocm_kernels=yes],
+             [AC_MSG_WARN([hipcc not found; ROCm validation will stage through host memory])])
        ])
 
 AM_CONDITIONAL([ROCM], [test x$enable_rocm = xyes])
+AM_CONDITIONAL([ROCM_KERNELS], [test "x$rocm_kernels" = "xyes"])
+AM_CONDITIONAL([ROCM_ARCH_SET], [test "x$ROCM_OFFLOAD_ARCH" != "x"])
+
+# Auto-detect ROCm DMABUF support, like CUDA does: enable it only when ROCm is
+# enabled, rdma-core can register dmabuf MRs and the HSA runtime can export
+# dmabuf handles. An explicit --enable-rocm-dmabuf still fails on a missing piece.
+AS_IF([test "x$enable_rocm_dmabuf" = xcheck], [
+       enable_rocm_dmabuf=no
+       AS_IF([test "x$enable_rocm" = xyes && test "x$HAVE_REG_DMABUF_MR" = xyes], [
+              AC_CHECK_HEADER([hsa/hsa_ext_amd.h],
+                              [AC_CHECK_LIB([hsa-runtime64], [hsa_amd_portable_export_dmabuf],
+                                            [enable_rocm_dmabuf=yes], [])],
+                              [])
+       ])
+       AC_MSG_CHECKING([whether to enable ROCm DMABUF support])
+       AC_MSG_RESULT([$enable_rocm_dmabuf])
+])
 
 AS_IF([test "x$enable_rocm_dmabuf" = xyes], [
        AS_IF([test "x$HAVE_REG_DMABUF_MR" = "xno"],
@@ -312,14 +414,37 @@ if [test $HAVE_EX_ODP = yes] && [test $HAVE_EX = yes]; then
         AC_DEFINE([HAVE_EX_ODP], [1], [Have Extended  ODP support])
 fi
 
-if [test "$CUDA_H_PATH" ]; then
-	AC_DEFINE([HAVE_CUDA], [1], [Enable CUDA feature])
-	AC_DEFINE_UNQUOTED([CUDA_PATH], "$CUDA_H_PATH" , [Enable CUDA feature])
-	LIBS=$LIBS" -lcuda"
-	AC_CHECK_LIB([cuda], [cuMemGetHandleForAddressRange], [HAVE_CUDA_CUMEMGETHANDLEFORADDRESSRANGE=yes], [HAVE_CUDA_CUMEMGETHANDLEFORADDRESSRANGE=no])
+AC_CHECK_LIB([dl], [dlclose],
+    [AC_MSG_RESULT([libdl found])
+     LIBS="$LIBS -ldl"],
+    [AC_MSG_ERROR([libdl not found. You need to install libdl for dynamic loading support])])
 
+
+# Check for CUDA header file in common location
+AC_MSG_CHECKING([for CUDA header file])
+cuda_found=no
+cuda_h_path=""
+
+if test -f "/usr/local/cuda/include/cuda.h"; then
+	cuda_h_path="/usr/local/cuda/include/cuda.h"
+	cuda_found=yes
+	AC_MSG_RESULT([found at $cuda_h_path])
+fi
+
+# User defined cuda header path
+if test -f "$CUDA_H_PATH"; then
+       cuda_h_path="$CUDA_H_PATH"
+       cuda_found=yes
+       AC_MSG_RESULT([found at $cuda_h_path])
+fi
+
+if test "$cuda_found" = "yes"; then
+	AC_DEFINE([HAVE_CUDA], [1], [Enable CUDA feature])
+	AC_DEFINE_UNQUOTED([CUDA_PATH], "$cuda_h_path" , [Enable CUDA feature])
+	AC_CHECK_LIB([cuda], [cuMemGetHandleForAddressRange], [HAVE_CUDA_CUMEMGETHANDLEFORADDRESSRANGE=yes], [HAVE_CUDA_CUMEMGETHANDLEFORADDRESSRANGE=no])
+	cuda_toolkit_version=`grep "define CUDA_VERSION" $cuda_h_path | cut -d' ' -f3`
 	AC_TRY_LINK([
-	#include <$CUDA_H_PATH>],
+	#include <$cuda_h_path>],
 	[int x = CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD|CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED;],
 	[CUDA_DMA_BUF_PARAMETERS_SUPPORT=yes], [CUDA_DMA_BUF_PARAMETERS_SUPPORT=no])
 	if [test "x$HAVE_REG_DMABUF_MR" = "xyes"] && [test "x$HAVE_CUDA_CUMEMGETHANDLEFORADDRESSRANGE" = "xyes"] && [test "x$CUDA_DMA_BUF_PARAMETERS_SUPPORT" = "xyes"]; then
@@ -327,27 +452,51 @@ if [test "$CUDA_H_PATH" ]; then
 		AC_DEFINE([HAVE_CUDA_DMABUF], [1], [Enable CUDA DMABUF feature])
 	fi
 	AC_TRY_LINK([
-	#include <$CUDA_H_PATH>],
+	#include <$cuda_h_path>],
 	[int x = CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE;],
 	[CUDA_DMA_BUF_MAPPING_TYPE_PCIE_SUPPORT=yes], [CUDA_DMA_BUF_MAPPING_TYPE_PCIE_SUPPORT=no])
 	if [test "x$CUDA_DMA_BUF_MAPPING_TYPE_PCIE_SUPPORT" = "xyes"] && [test "x$HAVE_REG_DMABUF_MR" = "xyes"]; then
 		AC_DEFINE([HAVE_DMABUF_MAPPING_TYPE_PCIE], [1], [Enable CUDA DMABUF handle mapping via PCIe BAR1])
 	fi
 
+	if [test "x$enable_cudart" != "xno"]; then
+		CUDA_TOOLKIT_PATH=$(dirname $(dirname $cuda_h_path))
+		CUDA_LIB_DIR=$(dirname $(dirname $cuda_h_path))/lib64
+		if [test ! -d "$CUDA_LIB_DIR"]; then
+			CUDA_LIB_DIR=$(dirname $(dirname $cuda_h_path))/lib
+		fi
+
+		# Probe for libcudart (don't pollute LIBS — only the plugin links it)
+		save_LIBS="$LIBS"
+		save_LDFLAGS="$LDFLAGS"
+		LDFLAGS="-L$CUDA_LIB_DIR $LDFLAGS"
+		AC_CHECK_LIB([cudart], [cudaMalloc], [have_cudart_lib=yes], [have_cudart_lib=no])
+		LIBS="$save_LIBS"
+		LDFLAGS="$save_LDFLAGS"
+
+		if [test "x$have_cudart_lib" = "xyes"]; then
+			enable_cudart=yes
+		elif [test "x$enable_cudart" = "xyes"]; then
+			AC_MSG_ERROR([--enable-cudart was given but libcudart not found])
+		else
+			AC_MSG_NOTICE([libcudart not found — GPU validation kernel will not be built])
+			enable_cudart=no
+		fi
+	fi
+
 	if [test "x$enable_cudart" = "xyes"]; then
 		AC_DEFINE([HAVE_CUDART], [1], [Enable CUDART features])
-		LIBS=$LIBS" -lcudart -lstdc++"
-		CPPFLAGS="-I$(dirname $CUDA_H_PATH)/include $CPPFLAGS"
-		LDFLAGS="-L$(dirname $(dirname $CUDA_H_PATH))/lib -L$(dirname $(dirname $CUDA_H_PATH))/lib64 $LDFLAGS"
+		LIBS=$LIBS" -lstdc++"
+		CPPFLAGS="-I$(dirname $cuda_h_path)/include $CPPFLAGS"
+		LDFLAGS="-L$CUDA_LIB_DIR $LDFLAGS"
 
 		if [test "x${gpu_arch}" != "x"]; then
 			NVCCFLAGS="${NVCCFLAGS} -arch compute_${gpu_arch} -code compute_${gpu_arch},sm_${gpu_arch}"
 			AC_MSG_NOTICE([Setting GPU_ARCH = ${gpu_arch}])
 		fi
 		NVCCFLAGS="${NVCCFLAGS} -Xcompiler -fpermissive"
-		AC_CHECK_DECLS([CUDA_VERSION], [HAVE_CUDA_VERSION=yes], [HAVE_CUDA_VERSION=no], [[#include "$CUDA_H_PATH"]])
+		AC_CHECK_DECLS([CUDA_VERSION], [HAVE_CUDA_VERSION=yes], [HAVE_CUDA_VERSION=no], [[#include "$cuda_h_path"]])
 		if [test "x$HAVE_CUDA_VERSION" = "xyes"]; then
-			cuda_toolkit_version=`grep "define CUDA_VERSION" $CUDA_H_PATH | cut -d' ' -f3`
 			AS_VERSION_COMPARE([$cuda_toolkit_version], [11070], [HAVE_CUDA_DIAGSUPPRESS=no], [HAVE_CUDA_DIAGSUPPRESS=yes], [HAVE_CUDA_DIAGSUPPRESS=yes])
 			if [test "x$HAVE_CUDA_DIAGSUPPRESS" = "xyes"]; then
 				NVCCFLAGS="${NVCCFLAGS} -Xcompiler -fpermissive -diag-suppress 2464 -diag-suppress 815"
@@ -356,20 +505,101 @@ if [test "$CUDA_H_PATH" ]; then
 			fi
 		fi
 
-		CUDA_TOOLKIT_PATH=$(dirname $(dirname $CUDA_H_PATH))
 		AC_DEFINE_UNQUOTED([CUDA_TOOLKIT_PATH], "$CUDA_TOOLKIT_PATH", [Path to the CUDA Toolkit])
 		AC_SUBST([NVCCFLAGS], ["${NVCCFLAGS}"])
 		AC_SUBST([NVCC], ["$CUDA_TOOLKIT_PATH/bin/nvcc"])
-
-		AC_CHECK_LIB([cudart], [cudaMalloc], [], [AC_MSG_ERROR([libcudart not found])])
+		AC_SUBST([CUDA_LIB_DIR], ["$CUDA_LIB_DIR"])
+		AC_MSG_NOTICE([CUDA runtime support enabled — will build GPU validation kernel])
 	fi
+else
+	if [test "x$enable_cudart" = "xyes"]; then
+		AC_MSG_ERROR([--enable-cudart was given but CUDA headers not found])
+	fi
+	enable_cudart=no
 fi
 AM_CONDITIONAL([CUDA_DMA_BUF_PARAMETERS_SUPPORT],[test "x$CUDA_DMA_BUF_PARAMETERS_SUPPORT" = "xyes"])
 AM_CONDITIONAL([CUDA_DMA_BUF_MAPPING_TYPE_PCIE_SUPPORT],[test "x$CUDA_DMA_BUF_MAPPING_TYPE_PCIE_SUPPORT" = "xyes"])
 
-AM_CONDITIONAL([CUDA], [test "$CUDA_H_PATH"])
-AM_CONDITIONAL([HAVE_CUDA], [test "$CUDA_H_PATH"])
+AM_CONDITIONAL([CUDA], [test "$cuda_h_path"])
+AM_CONDITIONAL([HAVE_CUDA], [test "$cuda_h_path"])
 AM_CONDITIONAL([HAVE_CUDART], [test "x$enable_cudart" = "xyes"])
+
+# Check for SUPA header file in user defined path
+if [test "$SUPA_H_PATH" ]; then
+	AC_DEFINE([HAVE_SUPA], [1], [Enable SUPA feature])
+	AC_DEFINE_UNQUOTED([SUPA_PATH], "$SUPA_H_PATH" , [Enable SUPA feature])
+	LIBS=$LIBS" -lsupa"
+	AC_CHECK_LIB([supa], [suMemGetHandleForAddressRange], [HAVE_SUPA_SUMEMGETHANDLEFORADDRESSRANGE=yes], [HAVE_SUPA_SUMEMGETHANDLEFORADDRESSRANGE=no])
+	AC_TRY_LINK([
+	#include <$SUPA_H_PATH>],
+	[int x = SU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD|SU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED;],
+	[SUPA_DMA_BUF_PARAMETERS_SUPPORT=yes], [SUPA_DMA_BUF_PARAMETERS_SUPPORT=no])
+	if [test "x$HAVE_REG_DMABUF_MR" = "xyes"] && [test "x$HAVE_SUPA_SUMEMGETHANDLEFORADDRESSRANGE" = "xyes"] && [test "x$SUPA_DMA_BUF_PARAMETERS_SUPPORT" = "xyes"]; then
+		AC_DEFINE([HAVE_SUPA_DMABUF], [1], [Enable SUPA DMABUF feature])
+	fi
+fi
+AM_CONDITIONAL([SUPA_DMA_BUF_PARAMETERS_SUPPORT],[test "x$SUPA_DMA_BUF_PARAMETERS_SUPPORT" = "xyes"])
+AM_CONDITIONAL([SUPA], [test "$SUPA_H_PATH"])
+
+# Check for MUSA header file in common locations.
+AC_MSG_CHECKING([for MUSA header file])
+musa_found=no
+musa_h_path=""
+
+if test -n "$MUSA_HOME" && test -f "$MUSA_HOME/include/musa.h"; then
+	musa_h_path="$MUSA_HOME/include/musa.h"
+	musa_found=yes
+	AC_MSG_RESULT([found at $musa_h_path])
+fi
+
+if test "$musa_found" = "no" && test -f "/usr/local/musa/include/musa.h"; then
+	musa_h_path="/usr/local/musa/include/musa.h"
+	musa_found=yes
+	AC_MSG_RESULT([found at $musa_h_path])
+fi
+
+# User defined MUSA header path.
+if test -f "$MUSA_H_PATH"; then
+	musa_h_path="$MUSA_H_PATH"
+	musa_found=yes
+	AC_MSG_RESULT([found at $musa_h_path])
+fi
+
+if test "$musa_found" = "yes"; then
+	AC_DEFINE([HAVE_MUSA], [1], [Enable MUSA feature])
+	AC_DEFINE_UNQUOTED([MUSA_PATH], "$musa_h_path", [Enable MUSA feature])
+
+	AC_CHECK_DECLS([muMemGetHandleForAddressRange],
+		[HAVE_MUSA_MUMEMGETHANDLEFORADDRESSRANGE=yes],
+		[HAVE_MUSA_MUMEMGETHANDLEFORADDRESSRANGE=no],
+		[[#include "$musa_h_path"]])
+
+	AC_TRY_COMPILE([
+	#include <$musa_h_path>],
+	[int x = MU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD|MU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED;],
+	[MUSA_DMA_BUF_PARAMETERS_SUPPORT=yes], [MUSA_DMA_BUF_PARAMETERS_SUPPORT=no])
+
+	if [test "x$HAVE_REG_DMABUF_MR" = "xyes"] && [test "x$HAVE_MUSA_MUMEMGETHANDLEFORADDRESSRANGE" = "xyes"] && [test "x$MUSA_DMA_BUF_PARAMETERS_SUPPORT" = "xyes"]; then
+		HAVE_MUSA_DMABUF=yes
+		AC_DEFINE([HAVE_MUSA_DMABUF], [1], [Enable MUSA DMABUF feature])
+	fi
+
+	AC_TRY_COMPILE([
+	#include <$musa_h_path>],
+	[int x = MU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE;],
+	[MUSA_DMA_BUF_MAPPING_TYPE_PCIE_SUPPORT=yes], [MUSA_DMA_BUF_MAPPING_TYPE_PCIE_SUPPORT=no])
+
+	if [test "x$MUSA_DMA_BUF_MAPPING_TYPE_PCIE_SUPPORT" = "xyes"] && [test "x$HAVE_REG_DMABUF_MR" = "xyes"]; then
+		AC_DEFINE([HAVE_MUSA_DMABUF_MAPPING_TYPE_PCIE], [1], [Enable MUSA DMABUF handle mapping via PCIe BAR1])
+	fi
+else
+	AC_MSG_RESULT([not found])
+fi
+
+AM_CONDITIONAL([MUSA_DMA_BUF_PARAMETERS_SUPPORT],[test "x$MUSA_DMA_BUF_PARAMETERS_SUPPORT" = "xyes"])
+AM_CONDITIONAL([MUSA_DMA_BUF_MAPPING_TYPE_PCIE_SUPPORT],[test "x$MUSA_DMA_BUF_MAPPING_TYPE_PCIE_SUPPORT" = "xyes"])
+AM_CONDITIONAL([MUSA], [test "$musa_h_path"])
+AM_CONDITIONAL([HAVE_MUSA], [test "$musa_h_path"])
 
 AC_ARG_ENABLE([neuron],
               [AS_HELP_STRING([--enable-neuron],
@@ -493,6 +723,16 @@ if [test $HAVE_IBV_WR_API = yes]; then
 	if [test $HAVE_UNSOLICITED_WRITE_RECV_SRD = yes]; then
 		AC_DEFINE([HAVE_SRD_WITH_UNSOLICITED_WRITE_RECV], [1], [Have SRD with unsolicited RDMA write with imm. support])
 	fi
+	AC_TRY_LINK([#include <infiniband/efadv.h>],
+		    [struct efadv_qp_init_attr *efa_attr; int x = efa_attr->sl;], [HAVE_SRD_QP_SL_SUPPORT=yes], [HAVE_SRD_QP_SL_SUPPORT=no])
+	if [test $HAVE_SRD_QP_SL_SUPPORT = yes]; then
+		AC_DEFINE([HAVE_SRD_QP_SL], [1], [Have SRD QP SL support])
+	fi
+	AC_TRY_LINK([#include <infiniband/efadv.h>],
+		    [int x = EFADV_QP_FLAGS_INLINE_WRITE;], [HAVE_WRITE_INLINE_SRD=yes], [HAVE_WRITE_INLINE_SRD=no])
+	if [test $HAVE_WRITE_INLINE_SRD = yes]; then
+		AC_DEFINE([HAVE_SRD_WRITE_INLINE], [1], [Have SRD with RDMA write inline support])
+	fi
 else
 	AC_CHECK_LIB([efa], [efadv_create_driver_qp], [HAVE_SRD=yes], [HAVE_SRD=no])
 fi
@@ -519,8 +759,10 @@ fi
 AC_TRY_LINK([#include <infiniband/verbs.h>],
 	[ibv_cq_ex_to_cq], [HAVE_CQ_EX=yes], [HAVE_CQ_EX=no])
 AM_CONDITIONAL([HAVE_CQ_EX], [test "x$HAVE_CQ_EX" = "xyes"])
-if [test $HAVE_CQ_EX = yes]; then
+if [test $HAVE_CQ_EX = yes] && [test $USE_CQ_EX = yes]; then
 	AC_DEFINE([HAVE_CQ_EX], [1], [Have CQ EX API support])
+else
+	HAVE_CQ_EX=no
 fi
 
 AC_TRY_LINK([#include <infiniband/verbs.h>],
@@ -530,11 +772,127 @@ if [test $HAVE_TD_API = yes]; then
 	AC_DEFINE([HAVE_TD_API], [1], [Have TD API support])
 fi
 
+AC_TRY_LINK([#include <infiniband/verbs.h>],
+	[ibv_reg_mr_ex], [HAVE_REG_MR_EX=yes], [HAVE_REG_MR_EX=no])
+AM_CONDITIONAL([HAVE_REG_MR_EX], [test "x$HAVE_REG_MR_EX" = "xyes"])
+if [test $HAVE_REG_MR_EX = yes]; then
+	AC_DEFINE([HAVE_REG_MR_EX], [1], [Have reg mr extended API support])
+fi
+
+AC_TRY_LINK([#include <infiniband/verbs.h>],
+	[ibv_reg_mr_iova(NULL, NULL, 0, 0, 0);], [HAVE_REG_MR_IOVA=yes], [HAVE_REG_MR_IOVA=no])
+if [test $HAVE_REG_MR_IOVA = yes]; then
+	AC_DEFINE([HAVE_REG_MR_IOVA], [1], [Have ibv_reg_mr_iova API support])
+fi
+
+# Check for SIMD support (for host data validation)
+AC_MSG_CHECKING([for AVX2 compiler support])
+save_CFLAGS="$CFLAGS"
+CFLAGS="$CFLAGS -mavx2"
+AC_COMPILE_IFELSE([AC_LANG_SOURCE([[
+#include <immintrin.h>
+int main() {
+    __m256i v = _mm256_setzero_si256();
+    __m256i r = _mm256_cmpeq_epi8(v, v);
+    (void)r;
+    return 0;
+}]])],
+[HAVE_AVX2_COMPILER=yes],
+[HAVE_AVX2_COMPILER=no])
+CFLAGS="$save_CFLAGS"
+AC_MSG_RESULT([$HAVE_AVX2_COMPILER])
+if test "$HAVE_AVX2_COMPILER" = "yes"; then
+	AC_MSG_CHECKING([for AVX2 runtime CPU support])
+	AC_RUN_IFELSE([AC_LANG_SOURCE([[
+int main() {
+#if defined(__x86_64__) || defined(__i386__)
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_cpu_supports("avx2") ? 0 : 1;
+#else
+    return 1;
+#endif
+#else
+    return 1;
+#endif
+}]])],
+	[HAVE_AVX2=yes],
+	[HAVE_AVX2=no],
+	[HAVE_AVX2=no])
+	AC_MSG_RESULT([$HAVE_AVX2])
+else
+	HAVE_AVX2=no
+fi
+if test "$HAVE_AVX2" = "yes"; then
+	AC_DEFINE([HAVE_AVX2], [1], [Have AVX2 SIMD support])
+	SIMD_CFLAGS="-mavx2"
+fi
+
+if test "$HAVE_AVX2" = "no"; then
+    AC_MSG_CHECKING([for SSE4.2 compiler support])
+    save_CFLAGS="$CFLAGS"
+    CFLAGS="$CFLAGS -msse4.2"
+    AC_COMPILE_IFELSE([AC_LANG_SOURCE([[
+#include <nmmintrin.h>
+int main() {
+    __m128i v = _mm_setzero_si128();
+    __m128i r = _mm_cmpeq_epi8(v, v);
+    (void)r;
+    return 0;
+}]])],
+    [HAVE_SSE42_COMPILER=yes],
+    [HAVE_SSE42_COMPILER=no])
+    CFLAGS="$save_CFLAGS"
+    AC_MSG_RESULT([$HAVE_SSE42_COMPILER])
+    if test "$HAVE_SSE42_COMPILER" = "yes"; then
+        AC_MSG_CHECKING([for SSE4.2 runtime CPU support])
+        AC_RUN_IFELSE([AC_LANG_SOURCE([[
+int main() {
+#if defined(__x86_64__) || defined(__i386__)
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_cpu_supports("sse4.2") ? 0 : 1;
+#else
+    return 1;
+#endif
+#else
+    return 1;
+#endif
+}]])],
+        [HAVE_SSE42=yes],
+        [HAVE_SSE42=no],
+        [HAVE_SSE42=no])
+        AC_MSG_RESULT([$HAVE_SSE42])
+    else
+        HAVE_SSE42=no
+    fi
+    if test "$HAVE_SSE42" = "yes"; then
+        AC_DEFINE([HAVE_SSE42], [1], [Have SSE4.2 SIMD support])
+        SIMD_CFLAGS="-msse4.2"
+    fi
+fi
+
+# Check for ARM NEON support
+AC_MSG_CHECKING([for ARM NEON support])
+AC_COMPILE_IFELSE([AC_LANG_SOURCE([[
+#include <arm_neon.h>
+int main() {
+    uint8x16_t v = vdupq_n_u8(0);
+    uint8x16_t r = vceqq_u8(v, v);
+    (void)r;
+    return 0;
+}]])],
+[HAVE_NEON=yes
+ AC_DEFINE([HAVE_NEON], [1], [Have ARM NEON SIMD support])
+ AC_MSG_RESULT([yes])],
+[HAVE_NEON=no
+ AC_MSG_RESULT([no])])
+
+AC_SUBST([SIMD_CFLAGS])
+
 CFLAGS="-g -Wall -D_GNU_SOURCE -O3 $CFLAGS"
 LDFLAGS="$LDFLAGS"
 LIBS=$LIBS" -lpthread"
-AM_CONDITIONAL([OPENCL], [test "$HAVE_OPENCL"])
-if [test $HAVE_OPENCL = yes]; then
+AM_CONDITIONAL([OPENCL], [test "x$HAVE_OPENCL" = "xyes"])
+if [test "x$HAVE_OPENCL" = "xyes"]; then
 	AC_DEFINE([HAVE_OPENCL], [1], [Enable OPENCL feature])
 	AC_CHECK_LIB([OpenCL], [clGetDeviceIDs], [], [AC_MSG_ERROR([libOpenCL not found])])
 fi

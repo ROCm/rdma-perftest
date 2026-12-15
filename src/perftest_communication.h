@@ -44,6 +44,10 @@
 #include <rdma/rdma_cma.h>
 #include "perftest_resources.h"
 
+#if defined(HAVE_MLX5DV)
+#include <infiniband/mlx5dv.h>
+#endif
+
 /* Macro for 64 bit variables to switch to/from net */
 #if BYTE_ORDER == BIG_ENDIAN
 #define ntoh_64(x) (x)
@@ -72,15 +76,21 @@
 #define ntoh_int(x) (int) ntohl((uint32_t) (x))
 #define hton_int(x) (int) htonl((uint32_t) (x))
 
-#define KEY_MSG_SIZE 	 (59)   /* Message size without gid. */
-#define KEY_MSG_SIZE_GID (108)   /* Message size with gid (MGID as well). */
+#define KEY_MSG_SIZE         (59)
+#define KEY_MSG_SIZE_GID     (108)
+#define KEY_MSG_SIZE_DV      (76)
+#define KEY_MSG_SIZE_GID_DV  (125)
+
 #define SYNC_SPEC_ID	 (5)
+#define KV_BUF_SIZE	 (2048)
 
-/* The Format of the message we pass through sockets , without passing Gid. */
+#define MAX_TIMEOUT_ITER (30000) /* Max iterations to wait for client to poll cq during handshake. */
+
 #define KEY_PRINT_FMT "%04x:%04x:%06x:%06x:%08x:%016llx:%08x"
+#define KEY_PRINT_FMT_DV "%04x:%04x:%06x:%06x:%08x:%016llx:%016llx:%08x"
 
-/* The Format of the message we pass through sockets (With Gid). */
 #define KEY_PRINT_FMT_GID "%04x:%04x:%06x:%06x:%08x:%016llx:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%08x:"
+#define KEY_PRINT_FMT_GID_DV "%04x:%04x:%06x:%06x:%08x:%016llx:%016llx:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%08x:"
 
 /* The Basic print format for all verbs. */
 #define BASIC_ADDR_FMT " %s address: LID %#04x QPN %#06x PSN %#06x"
@@ -160,6 +170,23 @@ void dealloc_comm_struct(struct perftest_comm *comm,
 int set_up_connection(struct pingpong_context *ctx,
 		struct perftest_parameters *user_param,
 		struct pingpong_dest *my_dest);
+
+/* validate_gid_index .
+ *
+ * Description : Validates that a GID index is within the runtime GID table
+ *               length reported for a device port.
+ *
+ * Parameters :
+ *  ctx          - Pingpong context used to get the device name for error reporting.
+ *  port_num     - Port number whose GID table length was queried.
+ *  gid_index    - Requested GID index.
+ *  gid_tbl_len  - GID table length reported by ibv_query_port.
+ *
+ * Return Value : SUCCESS,FAILURE.
+ */
+int validate_gid_index(struct pingpong_context *ctx,
+		uint8_t port_num, int gid_index, int gid_tbl_len);
+
 
 /* establish_connection .
  *
@@ -700,12 +727,14 @@ int rdma_cm_event_error_handler(struct pingpong_context *ctx,
 * Parameters:
 *
 *    ctx - Application contexts.
+*    event - RDMA CM event.
 *
 * Return value:
 *    None.
 *
 */
-void rdma_cm_disconnect_handler(struct pingpong_context *ctx);
+void rdma_cm_disconnect_handler(struct pingpong_context *ctx,
+		struct rdma_cm_event *event);
 
 /* rdma_cm_events_dispatcher:
 *
@@ -857,7 +886,6 @@ int rdma_cm_client_connection(struct pingpong_context *ctx,
 int create_rdma_cm_connection(struct pingpong_context *ctx,
 		struct perftest_parameters *user_param, struct perftest_comm *comm,
 		struct pingpong_dest *my_dest, struct pingpong_dest *rem_dest);
-
 
 #endif /* PERFTEST_COMMUNICATION_H */
 

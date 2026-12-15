@@ -41,6 +41,7 @@
 #include "perftest_parameters.h"
 #include "perftest_resources.h"
 #include "perftest_communication.h"
+#include "perftest_negotiation.h"
 
 /******************************************************************************
  *
@@ -80,6 +81,11 @@ int main(int argc, char *argv[])
 	ib_dev = ctx_find_dev(&user_param.ib_devname);
 	if (!ib_dev)
 		return 7;
+
+	/* Set the affinity to the CPU cores or NUMA node */
+	if (set_process_affinity(ib_dev->ibdev_path, &user_param)) {
+		goto return_error;
+	}
 
 	/* Getting the relevant context from the device */
 	ctx.context = ibv_open_device(ib_dev);
@@ -140,6 +146,13 @@ int main(int argc, char *argv[])
 	/* Allocating arrays needed for the test. */
 	if(alloc_ctx(&ctx,&user_param)){
 		fprintf(stderr, "Couldn't allocate context\n");
+		goto free_mem;
+	}
+
+	/* Negotiate parameters. */
+	if (negotiate_params(&ctx, &user_comm, &user_param)) {
+		fprintf(stderr, " Failed to negotiate parameters\n");
+		dealloc_ctx(&ctx, &user_param);
 		goto free_mem;
 	}
 

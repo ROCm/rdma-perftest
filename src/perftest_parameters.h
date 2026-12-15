@@ -56,6 +56,8 @@
 #include <infiniband/verbs.h>
 #include <unistd.h>
 #include <inttypes.h>
+#include <sched.h>
+#include <stdbool.h>
 #if !defined(__FreeBSD__)
 #include <malloc.h>
 #endif
@@ -113,6 +115,7 @@
 #define DEF_CQ_MOD    (100)
 #define DEF_SIZE_ATOMIC (8)
 #define DEF_QKEY      0x11111111
+#define DEF_IMM       (42)
 #define DEF_DURATION  (5)
 #define	DEF_MARGIN    (2)
 #define DEF_INIT_MARGIN (-1)
@@ -161,8 +164,6 @@
 #define MAX_TX	      (15000)
 #define MIN_SL	      (0)
 #define MAX_SL	      (15)
-#define MIN_GID_IX    (0)
-#define MAX_GID_IX    (64)
 #define MIN_QP_NUM    (1)
 #define MAX_QP_NUM    (16384)
 #define MIN_QP_MCAST  (1)
@@ -324,7 +325,7 @@
 } while (0)
 
 /* The Verb of the benchmark. */
-typedef enum { SEND , WRITE, WRITE_IMM, READ, ATOMIC } VerbType;
+typedef enum { SEND, SEND_IMM, WRITE, WRITE_IMM, READ, ATOMIC } VerbType;
 
 /* The type of the test */
 typedef enum { LAT , BW , LAT_BY_BW, FS_RATE } TestType;
@@ -391,6 +392,17 @@ enum ctx_device {
 	YUNSILICON_ANDES	= 35,
 	YUNSILICON_DIAMOND	= 36,
 	YUNSILICON_DIAMOND_NEXT	= 37,
+	NBL_LEONIS		= 38,
+	NBL_DRACO		= 39,
+	NBL_DF200		= 40,
+	NBL_RNIC400		= 41,
+	PENSANDO_ALL		= 42,
+	CONNECTX10		= 43,
+	BLUEFIELD4              = 44,
+	THEAD_NIC		= 45,
+	TCUX1			= 46,
+	TCU1_VF			= 47,
+	TCUX1_VF		= 48,
 };
 
 /* Units for rate limiter */
@@ -398,6 +410,9 @@ enum rate_limiter_units {MEGA_BYTE_PS, GIGA_BIT_PS, PACKET_PS};
 
 /*Types rate limit*/
 enum rate_limiter_types {HW_RATE_LIMIT, SW_RATE_LIMIT, PP_RATE_LIMIT, DISABLE_RATE_LIMIT};
+
+/* External declaration for the validation fill types string array */
+extern const char *validationFillStr[];
 
 /* Verbosity Levels for test report */
 enum verbosity_level {FULL_VERBOSITY=-1, OUTPUT_BW=0, OUTPUT_MR, OUTPUT_LAT };
@@ -444,11 +459,15 @@ enum memory_type {
 	MEMORY_HOST,
 	MEMORY_MMAP,
 	MEMORY_CUDA,
+	MEMORY_SUPA,
+	MEMORY_MUSA,
 	MEMORY_ROCM,
 	MEMORY_NEURON,
 	MEMORY_HL,
 	MEMORY_MLU,
-	MEMORY_OPENCL
+	MEMORY_OPENCL,
+	MEMORY_DM,
+	MEMORY_SYSTEM_DMABUF
 };
 
 enum cuda_mem_type {
@@ -457,7 +476,9 @@ enum cuda_mem_type {
 	CUDA_MEM_HOSTALLOC,
 	CUDA_MEM_HOSTREGISTER,
 	CUDA_MEM_MALLOC,
-	CUDA_MEM_TYPES
+	CUDA_MEM_VMM,
+	CUDA_MEM_TYPES,
+	CUDA_MEM_AUTO = CUDA_MEM_TYPES
 };
 
 enum gpu_touch_type {
@@ -465,6 +486,48 @@ enum gpu_touch_type {
 	GPU_TOUCH_ONCE,
 	GPU_TOUCH_INFINITE,
 	GPU_TOUCH_TYPES
+};
+
+/*
+ * Data validation type.
+ *
+ * ASYNC is the performance oriented validation: the receiver validates
+ * out of band and never backpressures the requestor, at the cost of
+ * requiring RC and ATOMIC support.
+ * SYNC validates inline on the receive path, which works over any
+ * transport and any device but does throttle the traffic.
+ */
+enum validation_type {
+	VALIDATION_NONE = 0,
+	VALIDATION_ASYNC,
+	VALIDATION_SYNC
+};
+
+static inline int validation_is_async(enum validation_type type)
+{
+	return type == VALIDATION_ASYNC;
+}
+
+static inline int validation_is_sync(enum validation_type type)
+{
+	return type == VALIDATION_SYNC;
+}
+
+/*
+ * How SYNC generates its payload. NONE means the user did not ask for a
+ * particular fill, in which case random is used.
+ */
+enum validation_fill {
+	VALIDATION_FILL_NONE = 0,
+	VALIDATION_FILL_RANDOM,
+	VALIDATION_FILL_SERIAL,
+	VALIDATION_FILL_PATTERN
+};
+
+/* Data validation mode */
+enum validation_mode {
+	VALIDATION_MODE_WRITE,  /* Receiver validates incoming WRITEs */
+	VALIDATION_MODE_READ    /* Initiator validates data it READ */
 };
 
 struct perftest_parameters {
@@ -529,6 +592,8 @@ struct perftest_parameters {
 	int				cpu_freq_f;
 	int				connection_type;
 	int				use_null_mr;
+	int				use_mr_iova;
+	uint64_t			mr_iova;
 	int				num_of_qps;
 	int				use_event;
 	int				eq_num;
@@ -597,7 +662,15 @@ struct perftest_parameters {
 	int				use_cuda_dmabuf;
 	int				use_cuda_pcie_mapping;
 	int				use_data_direct;
+	int				supa_device_id;
+	char				*supa_device_bus_id;
+	int				use_supa_dmabuf;
+	int				musa_device_id;
+	char				*musa_device_bus_id;
+	int				use_musa_dmabuf;
+	int				use_musa_pcie_mapping;
 	int				rocm_device_id;
+	char				*rocm_device_bus_id;
 	int				use_rocm_dmabuf;
 	int				neuron_core_id;
 	int				use_neuron_dmabuf;
@@ -607,8 +680,12 @@ struct perftest_parameters {
 	int                             opencl_platform_id;
 	int                             opencl_device_id;
 	int                             gpu_touch;
+	char				*dm_ib_devname;
+	int				use_ib_dm_dmabuf;
+	int				use_system_dmabuf;
 	char				*mmap_file;
 	unsigned long			mmap_offset;
+	int				use_cc_unprotected;
 	/* New test params format pilot. will be used in all flags soon,. */
 	enum ctx_test_method 		test_method;
 	enum ibv_transport_type 	transport_type;
@@ -669,12 +746,29 @@ struct perftest_parameters {
 	int 				has_source_ip;
 	int 			ah_allocated;
 	int				use_write_with_imm;
+	int				use_send_with_imm;
 	int				use_unsolicited_write;
-	int				use_ddp;
-	int				no_ddp;
+	int				use_enhanced_reorder;
+	int				no_enhanced_reorder;
 	int				connectionless;
 	uint16_t			cqe_poll;
 	int				use_cqe_poll;
+	int				tph_mem_type;
+	int				cpu_id;
+	int				processing_hints;
+	int				dynamic_cqe_poll;
+	int				sig_offload;
+	enum validation_type		data_validation;
+	int				data_validation_debug;
+	int				validation_chunks_per_qp; /* Dynamic buffer depth */
+	uint32_t			validation_chunk_size;    /* Operations per validation chunk (may differ from tx_depth) */
+	enum validation_mode		validation_mode;
+	cpu_set_t			cpu_affinity;     /* CPU mask for affinity */
+	int				numa_node;
+	int				disable_numa;
+	enum validation_fill		validation_fill;
+	uint32_t			data_start_value;
+	bool				dump_full_buffers;
 };
 
 struct report_options {
@@ -856,6 +950,22 @@ void print_report_lat (struct perftest_parameters *user_param);
  */
 void print_report_lat_duration (struct perftest_parameters *user_param);
 
+/* print_report_lat_interval
+ *
+ * Description :
+ *
+ *  Prints latency and transaction rate for one reporting interval.
+ *
+ * Parameters :
+ *
+ *   user_param     - Test parameters.
+ *   interval_iters - Iterations completed in the interval.
+ *   interval_time  - Interval length in cycles.
+ *
+ */
+void print_report_lat_interval (struct perftest_parameters *user_param,
+		uint64_t interval_iters, cycles_t interval_time);
+
 /* print_report_fs_rate
  *
  * Description : Prints the Flow steering rate and avarage latency to create flow
@@ -897,5 +1007,10 @@ int set_eth_mtu(struct perftest_parameters *user_param);
  *
  ******************************************************************************/
 enum ctx_device ib_dev_name(struct ibv_context *context);
+
+static inline bool has_recv_comp(VerbType verb)
+{
+	return verb == SEND || verb == SEND_IMM || verb == WRITE_IMM;
+}
 
 #endif /* PERFTEST_RESOURCES_H */

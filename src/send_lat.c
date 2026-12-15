@@ -49,6 +49,7 @@
 #include "perftest_resources.h"
 #include "multicast_resources.h"
 #include "perftest_communication.h"
+#include "perftest_negotiation.h"
 
 /******************************************************************************
  *
@@ -59,15 +60,20 @@ static int set_mcast_group(struct pingpong_context *ctx,
 {
 	struct ibv_port_attr port_attr;
 
+	if (ibv_query_port(ctx->context,user_param->ib_port,&port_attr)) {
+		return FAILURE;
+	}
+
+	if (validate_gid_index(ctx, user_param->ib_port,
+			       user_param->gid_index, port_attr.gid_tbl_len)) {
+		return FAILURE;
+	}
+
 	if (ibv_query_gid(ctx->context,user_param->ib_port,user_param->gid_index,&mcg_params->port_gid)) {
 		return FAILURE;
 	}
 
 	if (ibv_query_pkey(ctx->context,user_param->ib_port,DEF_PKEY_IDX,&mcg_params->pkey)) {
-		return FAILURE;
-	}
-
-	if (ibv_query_port(ctx->context,user_param->ib_port,&port_attr)) {
 		return FAILURE;
 	}
 	mcg_params->sm_lid  = port_attr.sm_lid;
@@ -212,6 +218,11 @@ int main(int argc, char *argv[])
 		goto return_error;
 	}
 
+	/* Set the affinity to the CPU cores or NUMA node */
+	if (set_process_affinity(ib_dev->ibdev_path, &user_param)) {
+		goto return_error;
+	}
+
 	/* Getting the relevant context from the device */
 	ctx.context = ctx_open_device(ib_dev, &user_param);
 	if (!ctx.context) {
@@ -269,6 +280,13 @@ int main(int argc, char *argv[])
 	/* Allocating arrays needed for the test. */
 	if(alloc_ctx(&ctx,&user_param)){
 		fprintf(stderr, "Couldn't allocate context\n");
+		goto free_mem;
+	}
+
+	/* Negotiate parameters. */
+	if (negotiate_params(&ctx, &user_comm, &user_param)) {
+		fprintf(stderr, " Failed to negotiate parameters\n");
+		dealloc_ctx(&ctx, &user_param);
 		goto free_mem;
 	}
 

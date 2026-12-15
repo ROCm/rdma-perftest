@@ -132,6 +132,16 @@ static inline int ipv6_addr_v4mapped(const struct in6_addr *a)
 			(a->s6_addr32[2] ^ htonl(0x0000ffff))) == 0UL));
 }
 
+/* Detect link-local scope in a GID address.
+ * IPv6: fe80::/10 per RFC 4291.
+ * IPv4-mapped: ::ffff:169.254.x.x per RFC 3927. */
+static inline int is_gid_link_local(const struct in6_addr *a, int is_ipv4)
+{
+	if (is_ipv4)
+		return (a->s6_addr[12] == 0xa9) && (a->s6_addr[13] == 0xfe);
+	return (a->s6_addr[0] == 0xfe) && ((a->s6_addr[1] & 0xc0) == 0x80);
+}
+
 
 /******************************************************************************
  *
@@ -160,8 +170,8 @@ static int post_one_recv_wqe(struct pingpong_context *ctx)
 	struct ibv_recv_wr *bad_wr;
 	struct ibv_sge list;
 
-	list.addr   = (uintptr_t)ctx->buf[0];
-	list.length = sizeof(struct pingpong_dest);
+	list.addr   = buf_to_mr_addr(ctx, 0, ctx->buf[0]);
+	list.length = MAX(sizeof(struct pingpong_dest), KV_BUF_SIZE);
 	list.lkey   = ctx->mr[0]->lkey;
 
 	wr.next = NULL;
@@ -186,7 +196,7 @@ static int post_recv_to_get_ah(struct pingpong_context *ctx)
 	struct ibv_recv_wr *bad_wr;
 	struct ibv_sge list;
 
-	list.addr   = (uintptr_t)ctx->buf[0];
+	list.addr   = buf_to_mr_addr(ctx, 0, ctx->buf[0]);
 	list.length = UD_ADDITION + sizeof(uint32_t);
 	list.lkey   = ctx->mr[0]->lkey;
 
@@ -218,7 +228,7 @@ static int send_qp_num_for_ah(struct pingpong_context *ctx,
 
 	memcpy(ctx->buf[0], &ctx->qp[0]->qp_num, sizeof(uint32_t));
 
-	list.addr   = (uintptr_t)ctx->buf[0];
+	list.addr   = buf_to_mr_addr(ctx, 0, ctx->buf[0]);
 	list.length = sizeof(uint32_t);
 	list.lkey   = ctx->mr[0]->lkey;
 
@@ -292,32 +302,56 @@ static int create_ah_from_wc_recv(struct pingpong_context *ctx,
 static int ethernet_write_keys(struct pingpong_dest *my_dest,
 		struct perftest_comm *comm)
 {
+	int dv = comm->rdma_params->data_validation;
+
 	if (my_dest->gid_index == -1) {
+		int msg_size = dv ? KEY_MSG_SIZE_DV : KEY_MSG_SIZE;
+		char msg[msg_size];
+		if (dv)
+			sprintf(msg, KEY_PRINT_FMT_DV, my_dest->lid, my_dest->out_reads,
+				my_dest->qpn, my_dest->psn, my_dest->rkey, my_dest->vaddr,
+				my_dest->tail_markers_vaddr, my_dest->srqn);
+		else
+			sprintf(msg, KEY_PRINT_FMT, my_dest->lid, my_dest->out_reads,
+					my_dest->qpn, my_dest->psn, my_dest->rkey, my_dest->vaddr,
+					my_dest->srqn);
 
-		char msg[KEY_MSG_SIZE];
-
-		sprintf(msg,KEY_PRINT_FMT,my_dest->lid,my_dest->out_reads,
-				my_dest->qpn,my_dest->psn, my_dest->rkey, my_dest->vaddr, my_dest->srqn);
-
-		if (write(comm->rdma_params->sockfd,msg,sizeof msg) != sizeof msg) {
+		if (write(comm->rdma_params->sockfd, msg, sizeof msg) != sizeof msg) {
 			perror("client write");
 			fprintf(stderr, "Couldn't send local address\n");
 			return 1;
 		}
 
 	} else {
-		char msg[KEY_MSG_SIZE_GID];
-		sprintf(msg,KEY_PRINT_FMT_GID, my_dest->lid,my_dest->out_reads,
-				my_dest->qpn,my_dest->psn, my_dest->rkey, my_dest->vaddr,
-				my_dest->gid.raw[0],my_dest->gid.raw[1],
-				my_dest->gid.raw[2],my_dest->gid.raw[3],
-				my_dest->gid.raw[4],my_dest->gid.raw[5],
-				my_dest->gid.raw[6],my_dest->gid.raw[7],
-				my_dest->gid.raw[8],my_dest->gid.raw[9],
-				my_dest->gid.raw[10],my_dest->gid.raw[11],
-				my_dest->gid.raw[12],my_dest->gid.raw[13],
-				my_dest->gid.raw[14],my_dest->gid.raw[15],
+		int msg_size = dv ? KEY_MSG_SIZE_GID_DV : KEY_MSG_SIZE_GID;
+		char msg[msg_size];
+
+		if (dv) {
+			sprintf(msg, KEY_PRINT_FMT_GID_DV, my_dest->lid, my_dest->out_reads,
+				my_dest->qpn, my_dest->psn, my_dest->rkey, my_dest->vaddr,
+				my_dest->tail_markers_vaddr,
+				my_dest->gid.raw[0], my_dest->gid.raw[1],
+				my_dest->gid.raw[2], my_dest->gid.raw[3],
+				my_dest->gid.raw[4], my_dest->gid.raw[5],
+				my_dest->gid.raw[6], my_dest->gid.raw[7],
+				my_dest->gid.raw[8], my_dest->gid.raw[9],
+				my_dest->gid.raw[10], my_dest->gid.raw[11],
+				my_dest->gid.raw[12], my_dest->gid.raw[13],
+				my_dest->gid.raw[14], my_dest->gid.raw[15],
 				my_dest->srqn);
+		} else {
+			sprintf(msg, KEY_PRINT_FMT_GID, my_dest->lid, my_dest->out_reads,
+					my_dest->qpn, my_dest->psn, my_dest->rkey, my_dest->vaddr,
+					my_dest->gid.raw[0], my_dest->gid.raw[1],
+					my_dest->gid.raw[2], my_dest->gid.raw[3],
+					my_dest->gid.raw[4], my_dest->gid.raw[5],
+					my_dest->gid.raw[6], my_dest->gid.raw[7],
+					my_dest->gid.raw[8], my_dest->gid.raw[9],
+					my_dest->gid.raw[10], my_dest->gid.raw[11],
+					my_dest->gid.raw[12], my_dest->gid.raw[13],
+					my_dest->gid.raw[14], my_dest->gid.raw[15],
+					my_dest->srqn);
+		}
 
 		if (write(comm->rdma_params->sockfd, msg, sizeof msg) != sizeof msg) {
 			perror("client write");
@@ -336,34 +370,53 @@ static int ethernet_write_keys(struct pingpong_dest *my_dest,
 static int ethernet_read_keys(struct pingpong_dest *rem_dest,
 		struct perftest_comm *comm)
 {
+	int dv = comm->rdma_params->data_validation;
+
 	if (rem_dest->gid_index == -1) {
 
 		int parsed;
-		char msg[KEY_MSG_SIZE];
+		int msg_size = dv ? KEY_MSG_SIZE_DV : KEY_MSG_SIZE;
+		char msg[msg_size];
 
-		if (read(comm->rdma_params->sockfd, msg, sizeof msg) != sizeof msg) {
+		if (read(comm->rdma_params->sockfd, msg, msg_size) != msg_size) {
 			fprintf(stderr, "ethernet_read_keys: Couldn't read remote address\n");
 			return 1;
 		}
 
-		parsed = sscanf(msg,KEY_PRINT_FMT,(unsigned int*)&rem_dest->lid,
+		if (dv) {
+			parsed = sscanf(msg,KEY_PRINT_FMT_DV,(unsigned int*)&rem_dest->lid,
 				(unsigned int*)&rem_dest->out_reads,(unsigned int*)&rem_dest->qpn,
-				(unsigned int*)&rem_dest->psn, &rem_dest->rkey,&rem_dest->vaddr,&rem_dest->srqn);
+				(unsigned int*)&rem_dest->psn, &rem_dest->rkey,&rem_dest->vaddr,
+				&rem_dest->tail_markers_vaddr,&rem_dest->srqn);
 
-		if (parsed != 7) {
+		if (parsed != 8) {
 			//coverity[string_null]
 			fprintf(stderr, "Couldn't parse line <%.*s>\n",(int)sizeof msg, msg);
 			return 1;
 		}
+		} else {
+			parsed = sscanf(msg, KEY_PRINT_FMT,
+					(unsigned int*)&rem_dest->lid,
+					(unsigned int*)&rem_dest->out_reads,
+					(unsigned int*)&rem_dest->qpn,
+					(unsigned int*)&rem_dest->psn,
+					&rem_dest->rkey, &rem_dest->vaddr,
+					&rem_dest->srqn);
+			if (parsed != 7) {
+				fprintf(stderr, "Couldn't parse line <%.*s>\n", msg_size, msg);
+				return 1;
+			}
+		}
 
 	} else {
 
-		char msg[KEY_MSG_SIZE_GID];
+		char msg[KEY_MSG_SIZE_GID_DV];
+		int msg_size = dv ? KEY_MSG_SIZE_GID_DV : KEY_MSG_SIZE_GID;
 		char *pstr = msg, *term;
 		char tmp[120];
 		int i;
 
-		if (read(comm->rdma_params->sockfd, msg, sizeof msg) != sizeof msg) {
+		if (read(comm->rdma_params->sockfd, msg, msg_size) != msg_size) {
 			fprintf(stderr, "ethernet_read_keys: Couldn't read remote address\n");
 			return 1;
 		}
@@ -401,26 +454,30 @@ static int ethernet_read_keys(struct pingpong_dest *rem_dest,
 		term = strpbrk(pstr, ":");
 		memcpy(tmp, pstr, term - pstr);
 		tmp[term - pstr] = 0;
-
 		rem_dest->vaddr = strtoull(tmp, NULL, 16); /*VA*/
+
+		if (dv) {
+			pstr += term - pstr + 1;
+			term = strpbrk(pstr, ":");
+			memcpy(tmp, pstr, term - pstr);
+			tmp[term - pstr] = 0;
+
+			rem_dest->tail_markers_vaddr = strtoull(tmp, NULL, 16); /*TAIL_MARKERS_VA*/
+		}
 
 		for (i = 0; i < 15; ++i) {
 			pstr += term - pstr + 1;
 			term = strpbrk(pstr, ":");
 			memcpy(tmp, pstr, term - pstr);
 			tmp[term - pstr] = 0;
-
 			rem_dest->gid.raw[i] = (unsigned char)strtoll(tmp, NULL, 16);
 		}
 
 		pstr += term - pstr + 1;
-
 		strcpy(tmp, pstr);
 		rem_dest->gid.raw[15] = (unsigned char)strtoll(tmp, NULL, 16);
 
-
 		pstr += term - pstr + 4;
-
 		term = strpbrk(pstr, ":");
 		memcpy(tmp, pstr, term - pstr);
 		tmp[term - pstr] = 0;
@@ -454,14 +511,15 @@ static int rdma_write_keys(struct pingpong_dest *my_dest,
 	m_my_dest.srqn		= htobe32(my_dest->srqn);
 	m_my_dest.gid_index	= htobe32(my_dest->gid_index);
 	m_my_dest.vaddr		= htobe64(my_dest->vaddr);
+	m_my_dest.tail_markers_vaddr = htobe64(my_dest->tail_markers_vaddr);
 
 	for(i=0; i<16; i++) {
 		m_my_dest.gid.raw[i] = my_dest->gid.raw[i];
 	}
 
-	memcpy(comm->rdma_ctx->buf[0], &m_my_dest, sizeof(struct pingpong_dest));
+	memcpy(comm->rdma_ctx->buf[0], &m_my_dest, sizeof(m_my_dest));
 	#else
-	memcpy(comm->rdma_ctx->buf[0], &my_dest, sizeof(struct pingpong_dest));
+	memcpy(comm->rdma_ctx->buf[0], my_dest, sizeof(*my_dest));
 	#endif
 	list.addr   = (uintptr_t)comm->rdma_ctx->buf[0];
 	list.length = sizeof(struct pingpong_dest);
@@ -505,28 +563,41 @@ static int rdma_read_keys(struct pingpong_dest *rem_dest,
 	struct ibv_wc wc;
 	int ne;
 
+	unsigned long timeout_counter = 0;
+
 	do {
-		ne = ibv_poll_cq(comm->rdma_ctx->recv_cq,1,&wc);
+		ne = ibv_poll_cq(comm->rdma_ctx->recv_cq, 1, &wc);
+		if (ne == 0) {
+			timeout_counter++;
+			usleep(2000); /* sleep 2ms before polling cq again */
+			if (timeout_counter > MAX_TIMEOUT_ITER) {
+				fprintf(stderr,
+					"Error: Timeout waiting for remote data.\n");
+				return 1;
+			}
+		}
 	} while (ne == 0);
 
 	if (wc.status || !(wc.opcode & IBV_WC_RECV) || wc.wr_id != SYNC_SPEC_ID) {
 		//coverity[uninit_use_in_call]
-		fprintf(stderr, "Bad wc status -- %d -- %d \n",(int)wc.status,(int)wc.wr_id);
+		fprintf(stderr, "Bad wc status -- %d -- %d\n", (int)wc.status, (int)wc.wr_id);
 		return 1;
 	}
 
 	#ifdef HAVE_ENDIAN
-	memcpy(&a_rem_dest,comm->rdma_ctx->buf[0],sizeof(struct pingpong_dest));
+	memcpy(&a_rem_dest, comm->rdma_ctx->buf[0], sizeof(a_rem_dest));
 	rem_dest->lid   = ntohl(a_rem_dest.lid);
 	rem_dest->out_reads     = ntohl(a_rem_dest.out_reads);
 	rem_dest->qpn   = ntohl(a_rem_dest.qpn);
 	rem_dest->psn   = ntohl(a_rem_dest.psn);
 	rem_dest->rkey  = ntohl(a_rem_dest.rkey);
-
 	rem_dest->vaddr         = be64toh(a_rem_dest.vaddr);
+	rem_dest->tail_markers_vaddr = be64toh(a_rem_dest.tail_markers_vaddr);
 	memcpy(rem_dest->gid.raw, &(a_rem_dest.gid), 16*sizeof(uint8_t));
+	rem_dest->srqn  = ntohl(a_rem_dest.srqn);
+	rem_dest->gid_index = ntohl(a_rem_dest.gid_index);
 	#else
-	memcpy(&rem_dest,comm->rdma_ctx->buf[0],sizeof(struct pingpong_dest));
+	memcpy(rem_dest, comm->rdma_ctx->buf[0], sizeof(*rem_dest));
 	#endif
 
 	if (post_one_recv_wqe(comm->rdma_ctx)) {
@@ -549,8 +620,6 @@ int ibv_query_gid_type(struct ibv_context *context, uint8_t port_num,
 	unsigned int index, enum ibv_gid_type *type);
 
 #endif
-
-enum who_is_better {LEFT_IS_BETTER, EQUAL, RIGHT_IS_BETTER};
 
 struct roce_version_sorted_enum {
 	enum ibv_gid_type type;
@@ -581,80 +650,105 @@ int find_roce_version_rate(enum ibv_gid_type roce_ver) {
 	}
 	return -1;
 }
-
-/* RoCE V2 > V1
- * other RoCE versions will be ignored until added to roce_versions_sorted array */
-static int check_better_roce_version(enum ibv_gid_type roce_ver, enum ibv_gid_type roce_ver_rival)
-{
-	int roce_ver_rate = find_roce_version_rate(roce_ver);
-	int roce_ver_rate_rival = find_roce_version_rate(roce_ver_rival);
-
-	if (roce_ver_rate < roce_ver_rate_rival)
-		return RIGHT_IS_BETTER;
-	else if (roce_ver_rate > roce_ver_rate_rival)
-		return LEFT_IS_BETTER;
-	else
-		return EQUAL;
-}
 #endif
 
-static int get_best_gid_index (struct pingpong_context *ctx,
-		  struct perftest_parameters *user_param,
-		  struct ibv_port_attr *attr, int port)
+/* Weights for GID scoring — each weight must exceed the maximum
+ * contribution of all lower-priority criteria combined. */
+enum gid_score_weights {
+	GID_SCORE_ROCE_MAX	= 9,
+	GID_SCORE_GLOBAL_SCOPE	= 10,
+	GID_SCORE_ADDR_FAMILY	= 100,
+};
+
+/*
+ * Score a single GID table entry for automatic GID index selection.
+ *
+ * Scoring priorities (highest weight first):
+ *   +GID_SCORE_ADDR_FAMILY   address family matches user preference (--ipv6 / default IPv4)
+ *   +GID_SCORE_GLOBAL_SCOPE  address has global/ULA scope, not link-local
+ *                            (fe80::/10 for IPv6, 169.254.0.0/16 for IPv4-mapped)
+ *   +N                       RoCE version rate (v2=2 > v1=1), clamped to GID_SCORE_ROCE_MAX
+ *
+ * Returns -1 for entries that should be skipped (query failure or empty GID).
+ */
+static int compute_gid_score(struct ibv_context *context, uint8_t port,
+			     int index, int prefer_ipv6)
 {
-	int gid_index = 0, i;
-	union ibv_gid temp_gid, temp_gid_rival;
-	int is_ipv4, is_ipv4_rival;
+	union ibv_gid gid;
+	static const union ibv_gid zero_gid;
+	int score = 0;
+	int is_ipv4;
 
-	for (i = 1; i < attr->gid_tbl_len; i++) {
-		if (ibv_query_gid(ctx->context, port, gid_index, &temp_gid)) {
-			return -1;
-		}
+	if (ibv_query_gid(context, port, index, &gid))
+		return -1;
 
-		if (ibv_query_gid(ctx->context, port, i, &temp_gid_rival)) {
-			return -1;
-		}
+	if (!memcmp(&gid, &zero_gid, sizeof(gid)))
+		return -1;
 
-		is_ipv4 = ipv6_addr_v4mapped((struct in6_addr *)temp_gid.raw);
-		is_ipv4_rival = ipv6_addr_v4mapped((struct in6_addr *)temp_gid_rival.raw);
+	is_ipv4 = ipv6_addr_v4mapped((struct in6_addr *)gid.raw);
 
-		if (is_ipv4_rival && !is_ipv4 && !user_param->ipv6)
-			gid_index = i;
-		else if (!is_ipv4_rival && is_ipv4 && user_param->ipv6)
-			gid_index = i;
+	if ((prefer_ipv6 && !is_ipv4) || (!prefer_ipv6 && is_ipv4))
+		score += GID_SCORE_ADDR_FAMILY;
+
+	if (!is_gid_link_local((struct in6_addr *)gid.raw, is_ipv4))
+		score += GID_SCORE_GLOBAL_SCOPE;
+
 #ifdef HAVE_GID_TYPE
-		else {
+	{
+		int roce_rate = 0;
 #ifdef HAVE_GID_TYPE_DECLARED
-			struct ibv_gid_entry roce_version, roce_version_rival;
-
-			if (ibv_query_gid_ex(ctx->context, port, gid_index, &roce_version, 0))
-				continue;
-
-			if (ibv_query_gid_ex(ctx->context, port, i, &roce_version_rival, 0))
-				continue;
-
-			//coverity[uninit_use_in_call]
-			if (check_better_roce_version(roce_version.gid_type, roce_version_rival.gid_type) == RIGHT_IS_BETTER) {
-				gid_index = i;
-			}
-
+		struct ibv_gid_entry gid_entry;
+		if (!ibv_query_gid_ex(context, port, index, &gid_entry, 0))
+			roce_rate = find_roce_version_rate(gid_entry.gid_type);
 #else
-			enum ibv_gid_type roce_version, roce_version_rival;
-
-			if (ibv_query_gid_type(ctx->context, port, gid_index, &roce_version))
-				continue;
-
-			if (ibv_query_gid_type(ctx->context, port, i, &roce_version_rival))
-				continue;
-
-			if (check_better_roce_version(roce_version, roce_version_rival) == RIGHT_IS_BETTER) {
-				gid_index = i;
-			}
+		enum ibv_gid_type gid_type;
+		if (!ibv_query_gid_type(context, port, index, &gid_type))
+			roce_rate = find_roce_version_rate(gid_type);
 #endif
-		}
-#endif
+		if (roce_rate > 0)
+			score += roce_rate < GID_SCORE_ROCE_MAX ? roce_rate : GID_SCORE_ROCE_MAX;
 	}
-	return gid_index;
+#endif
+
+	return score;
+}
+
+static int get_best_gid_index(struct pingpong_context *ctx,
+			      struct perftest_parameters *user_param,
+			      struct ibv_port_attr *attr, uint8_t port)
+{
+	int best_index = -1;
+	int best_score = -1;
+	int i;
+
+	/* The GID table length is device/port dependent. */
+	for (i = 0; i < attr->gid_tbl_len; i++) {
+		int score = compute_gid_score(ctx->context, port,
+					      i, user_param->ipv6);
+		if (score > best_score) {
+			best_score = score;
+			best_index = i;
+		}
+	}
+
+	return best_index;
+}
+
+int validate_gid_index(struct pingpong_context *ctx,
+		uint8_t port_num, int gid_index, int gid_tbl_len)
+{
+	const char *dev_name = "unknown";
+
+	if (ctx && ctx->context && ctx->context->device)
+		dev_name = ibv_get_device_name(ctx->context->device);
+
+	if (gid_index < 0 || gid_tbl_len <= 0 || gid_index >= gid_tbl_len) {
+		fprintf(stderr, "GID index out of range for device %s port %u: requested gid index %d, detected gid_tbl_len %d\n",
+			dev_name, (unsigned)port_num, gid_index, gid_tbl_len);
+		return FAILURE;
+	}
+
+	return SUCCESS;
 }
 
 /******************************************************************************
@@ -846,11 +940,14 @@ int set_up_connection(struct pingpong_context *ctx,
 		num_of_qps_per_port = num_of_qps / 2;
 	}
 
-	if (user_param->gid_index != -1) {
+	if (user_param->gid_index != DEF_GID_INDEX || user_param->use_gid_user) {
 		if (ibv_query_port(ctx->context, user_param->ib_port, &attr))
 			return 0;
 
 		if (user_param->use_gid_user) {
+			if (validate_gid_index(ctx, user_param->ib_port,
+					       user_param->gid_index, attr.gid_tbl_len))
+				return -1;
 			if (ibv_query_gid(ctx->context, user_param->ib_port, user_param->gid_index, &temp_gid))
 				return -1;
 		} else {
@@ -869,7 +966,10 @@ int set_up_connection(struct pingpong_context *ctx,
 				return 0;
 
 			if (user_param->use_gid_user) {
-				if (ibv_query_gid(ctx->context, user_param->ib_port2, user_param->gid_index, &temp_gid2))
+				if (validate_gid_index(ctx, user_param->ib_port2,
+						       user_param->gid_index2, attr.gid_tbl_len))
+					return -1;
+				if (ibv_query_gid(ctx->context, user_param->ib_port2, user_param->gid_index2, &temp_gid2))
 					return -1;
 			} else {
 				user_param->gid_index2 = get_best_gid_index(ctx, user_param, &attr, user_param->ib_port2);
@@ -908,10 +1008,27 @@ int set_up_connection(struct pingpong_context *ctx,
 
 		/* Each qp gives his receive buffer address.*/
 		my_dest[i].out_reads = user_param->out_reads;
+		my_dest[i].tail_markers_vaddr = 0;  /* Default: not used */
 		if (user_param->mr_per_qp)
-			my_dest[i].vaddr = (uintptr_t)ctx->buf[i] + BUFF_SIZE(ctx->size,ctx->cycle_buffer);
-		else
-			my_dest[i].vaddr = (uintptr_t)ctx->buf[0] + (user_param->num_of_qps + i)*BUFF_SIZE(ctx->size,ctx->cycle_buffer);
+			my_dest[i].vaddr = buf_to_mr_addr(ctx, i, ctx->buf[i]) + BUFF_SIZE(ctx->size,ctx->cycle_buffer);
+		else if (validation_is_async(user_param->data_validation)) {
+			if (user_param->verb == READ) {
+			/* READ: Publish Pattern Buffers address (offset 0).
+				* Peer will RDMA READ from here. */
+				my_dest[i].vaddr = buf_to_mr_addr(ctx, 0, ctx->buf[0]);
+			} else {
+				/* WRITE: Publish recv_slots address (64-byte aligned).
+					* Peer will RDMA WRITE to here. */
+				my_dest[i].vaddr = buf_to_mr_addr(ctx, 0, ctx->buf[0]) + ctx->recv_slots_offset + i * (user_param->validation_chunks_per_qp*user_param->validation_chunk_size*ctx->payload_size);
+			}
+			/* Publish tail_markers address (64-byte aligned) for both READ and WRITE */
+			my_dest[i].tail_markers_vaddr = buf_to_mr_addr(ctx, 0, ctx->buf[0]) + ctx->tail_markers_offset;
+		} else
+			my_dest[i].vaddr = buf_to_mr_addr(ctx, 0, ctx->buf[0]) + (user_param->num_of_qps + i)*BUFF_SIZE(ctx->size,ctx->cycle_buffer);
+
+		if (validation_is_sync(user_param->data_validation) && user_param->machine == CLIENT) {
+			my_dest[i].tail_markers_vaddr = ctx->data_validation_hint;
+		}
 
 		if (user_param->dualport==ON) {
 
@@ -951,6 +1068,7 @@ int set_up_connection(struct pingpong_context *ctx,
 	}
 	return 0;
 }
+
 
 /******************************************************************************
  *
@@ -1098,7 +1216,7 @@ int rdma_client_connect(struct pingpong_context *ctx,struct perftest_parameters 
 	}
 
 	memset(&conn_param, 0, sizeof conn_param);
-	if (user_param->verb == READ || user_param->verb == ATOMIC) {
+	if (user_param->verb == READ || user_param->verb == ATOMIC || validation_is_async(user_param->data_validation)) {
 		conn_param.responder_resources = user_param->out_reads;
 		conn_param.initiator_depth = user_param->out_reads;
 	}
@@ -1125,9 +1243,10 @@ int rdma_client_connect(struct pingpong_context *ctx,struct perftest_parameters 
 	}
 
 	if (event->event != RDMA_CM_EVENT_ESTABLISHED) {
-		fprintf(stderr, "Unexpected CM event bl blka %d\n", event->event);
+		fprintf(stderr, "Unexpected CM event bl blka %s; error: %d.\n",
+		rdma_event_str(event->event), event->status);
 		rdma_ack_cm_event(event);
-                return FAILURE;
+		return FAILURE;
 	}
 
 	if (user_param->connection_type == UD) {
@@ -1245,6 +1364,13 @@ int rdma_server_connect(struct pingpong_context *ctx,
 	}
 
 	ctx->cm_id = (struct rdma_cm_id*)event->id;
+	if (!ctx->cm_id->verbs) {
+		fprintf(stderr, "No verbs device for RDMA CM request on %s; check whether it has a valid GUID\n",
+			user_param->ib_devname ? user_param->ib_devname : "the selected device");
+		rdma_reject(ctx->cm_id, NULL, 0);
+		rdma_ack_cm_event(event);
+		return FAILURE;
+	}
 	ctx->context = ctx->cm_id->verbs;
 
 	if (user_param->work_rdma_cm == ON)
@@ -1259,7 +1385,7 @@ int rdma_server_connect(struct pingpong_context *ctx,
 	}
 
 	memset(&conn_param, 0, sizeof conn_param);
-	if (user_param->verb == READ || user_param->verb == ATOMIC) {
+	if (user_param->verb == READ || user_param->verb == ATOMIC || validation_is_async(user_param->data_validation)) {
 		conn_param.responder_resources = user_param->out_reads;
 		conn_param.initiator_depth = user_param->out_reads;
 	}
@@ -1348,8 +1474,13 @@ int create_comm_struct(struct perftest_comm *comm,
 	comm->rdma_params->use_old_post_send	= user_param->use_old_post_send;
 	comm->rdma_params->source_ip		= user_param->source_ip;
 	comm->rdma_params->has_source_ip	= user_param->has_source_ip;
+	comm->rdma_params->tph_mem_type	= user_param->tph_mem_type;
+	comm->rdma_params->processing_hints	= user_param->processing_hints;
+	comm->rdma_params->cpu_id		= user_param->cpu_id;
+	comm->rdma_params->data_validation = user_param->data_validation;
 	comm->rdma_params->memory_type		= MEMORY_HOST;
 	comm->rdma_params->memory_create	= host_memory_create;
+	comm->rdma_params->use_hugepages	= user_param->use_hugepages;
 
 	if (user_param->use_rdma_cm) {
 
@@ -1675,28 +1806,44 @@ int rdma_write_data(void *data,
  ******************************************************************************/
 int ethernet_write_data(struct perftest_comm *comm, char *msg, size_t size)
 {
-	if (write(comm->rdma_params->sockfd, msg, size) != size) {
-		perror("client write");
-		fprintf(stderr, "Couldn't send reports\n");
-		return 1;
+	size_t sent = 0;
+	while (sent < size) {
+		ssize_t n = write(comm->rdma_params->sockfd, msg + sent, size - sent);
+		if (n < 0) {
+			perror("ethernet_write_data");
+			return FAILURE;
+		}
+		if (n == 0) {
+			fprintf(stderr, "ethernet_write_data: peer closed connection\n");
+			return FAILURE;
+		}
+		sent += n;
 	}
 
-	return 0;
-
+	return SUCCESS;
 }
+
 /******************************************************************************
  *
  ******************************************************************************/
 int ethernet_read_data(struct perftest_comm *comm, char *recv_msg, size_t size)
 {
-	if (read(comm->rdma_params->sockfd, recv_msg, size) != size) {
-		fprintf(stderr, "ethernet_read_data: Couldn't read reports\n");
-		return 1;
+	size_t got = 0;
+	while (got < size) {
+		ssize_t n = read(comm->rdma_params->sockfd, recv_msg + got, size - got);
+		if (n < 0) {
+			perror("ethernet_read_data");
+			return FAILURE;
+		}
+		if (n == 0) {
+			fprintf(stderr, "ethernet_read_data: peer closed connection\n");
+			return FAILURE;
+		}
+		got += n;
 	}
 
-	return 0;
+	return SUCCESS;
 }
-
 
 /******************************************************************************
  *
@@ -2007,7 +2154,7 @@ int check_mtu(struct ibv_context *context,struct perftest_parameters *user_param
 			user_param->size = RAWETH_MIN_MSG_SIZE;
 		}
 	} else if (user_param->connection_type == SRD) {
-		if (user_param->verb == SEND) {
+		if (user_param->verb == SEND || user_param->verb == SEND_IMM) {
 			struct ibv_port_attr port_attr;
 
 			if (ibv_query_port(context, user_param->ib_port, &port_attr)) {
@@ -2028,7 +2175,7 @@ int check_mtu(struct ibv_context *context,struct perftest_parameters *user_param
 					return FAILURE;
 				}
 			}
-		} else if (user_param->verb == READ || user_param->verb == WRITE) {
+		} else if (user_param->verb == READ || user_param->verb == WRITE || user_param->verb == WRITE_IMM) {
 #ifdef HAVE_SRD
 			struct efadv_device_attr efa_device_attr = {0};
 
@@ -2047,7 +2194,7 @@ int check_mtu(struct ibv_context *context,struct perftest_parameters *user_param
 				fprintf(stderr, "SRD connection not possible in READ verb\n");
 				exit(1);
 #endif
-			} else if (user_param->verb == WRITE) {
+			} else if (user_param->verb == WRITE || user_param->verb == WRITE_IMM) {
 #ifdef HAVE_SRD_WITH_RDMA_WRITE
 				if (!(efa_device_attr.device_caps & EFADV_DEVICE_ATTR_CAPS_RDMA_WRITE)) {
 					fprintf(stderr, "Write verb is not supported with this EFA device\n");
@@ -2164,7 +2311,7 @@ int rdma_cm_request_ud_connection_parameters(struct pingpong_context *ctx,
 
 	sge.length = UD_ADDITION + sizeof(uint32_t);
 	sge.lkey = ctx->mr[connection_index]->lkey;
-	sge.addr = (uintptr_t)ctx->buf[connection_index];
+	sge.addr = buf_to_mr_addr(ctx, connection_index, ctx->buf[connection_index]);
 
 	rc = ibv_post_recv(cm_node->cma_id->qp, &recv_wr, &recv_failure);
 	if (rc) {
@@ -2275,7 +2422,7 @@ int rdma_cm_send_ud_connection_parameters(struct pingpong_context *ctx,
 
 	sge.length = sizeof(uint32_t);
 	sge.lkey = ctx->mr[connection_index]->lkey;
-	sge.addr = (uintptr_t)ctx->buf[connection_index];
+	sge.addr = buf_to_mr_addr(ctx, connection_index, ctx->buf[connection_index]);
 
 	rc = ibv_post_send(cm_node->cma_id->qp, &send_wr, &bad_send_wr);
 	if (rc) {
@@ -2408,15 +2555,26 @@ error:
 int rdma_cm_route_handler(struct pingpong_context *ctx,
 		struct perftest_parameters *user_param, struct rdma_cm_id *cma_id)
 {
-	int rc, connection_index;
+	int i, rc, connection_index = -1;
 	char *error_message;
 	struct rdma_conn_param conn_param;
 
+	/* find the matching QP index for the given cma_id */
+	for (i = 0; i < user_param->num_of_qps; i++) {
+		if (ctx->cma_master.nodes[i].cma_id == cma_id) {
+			connection_index = i;
+			break;
+		}
+	}
+	if (connection_index == -1) {
+		error_message = "Failed to find matching CM node.";
+		goto error;
+	}
+
 	ctx->context = cma_id->verbs;
-	connection_index = ctx->cma_master.connection_index;
 
 	// Initialization of client contexts in case of first connection:
-	if (connection_index == 0) {
+	if ((user_param->use_event && !ctx->send_channel)|| !ctx->pd) {
 		rc = ctx_init(ctx, user_param);
 		if (rc) {
 			error_message = "Failed to initialize RDMA contexts.";
@@ -2425,15 +2583,20 @@ int rdma_cm_route_handler(struct pingpong_context *ctx,
 	}
 
 	ctx->cm_id = cma_id;
-	rc = create_qp_main(ctx, user_param, connection_index);
-	if (rc) {
-		error_message = "Failed to create QP.";
-		goto error;
+
+	/* Only create qp when it's not available
+	 * (i.e. avoid recreating qp during retry) */
+	if(!ctx->qp[connection_index]) {
+		rc = create_qp_main(ctx, user_param, connection_index);
+		if (rc) {
+			error_message = "Failed to create QP.";
+			goto error;
+		}
 	}
 
 	memset(&conn_param, 0, sizeof conn_param);
 
-	if (user_param->verb == READ || user_param->verb == ATOMIC) {
+	if (user_param->verb == READ || user_param->verb == ATOMIC || validation_is_async(user_param->data_validation)) {
 		conn_param.responder_resources = user_param->out_reads;
 		conn_param.initiator_depth = user_param->out_reads;
 	}
@@ -2446,11 +2609,13 @@ int rdma_cm_route_handler(struct pingpong_context *ctx,
 	rc = rdma_connect(cma_id, &conn_param);
 	if (rc) {
 		error_message = "Failed to connect through RDMA CM.";
+		/* IB core will destroy cm id if failed.
+		 * Set cma_id to NULL to avoid double free.*/
+		ctx->cm_id = NULL;
+		ctx->cma_master.nodes[connection_index].cma_id = NULL;
 		goto error;
 	}
 
-	ctx->cma_master.nodes[connection_index].connected = 1;
-	ctx->cma_master.connection_index++;
 	return rc;
 
 error:
@@ -2484,7 +2649,7 @@ int rdma_cm_connection_request_handler(struct pingpong_context *ctx,
 
 	ctx->context = cma_id->verbs;
 	// Initialization of server contexts in case of first connection:
-	if (connection_index == 0) {
+	if ((user_param->use_event && !ctx->send_channel)|| !ctx->pd) {
 		rc = ctx_init(ctx, user_param);
 		if (rc) {
 			error_message = "Failed to initialize RDMA contexts.";
@@ -2493,21 +2658,24 @@ int rdma_cm_connection_request_handler(struct pingpong_context *ctx,
 	}
 
 	ctx->cm_id = cm_node->cma_id;
-	rc = create_qp_main(ctx, user_param, connection_index);
-	if (rc) {
-		error_message = "Failed to create QP.";
-		goto error_2;
+
+	/* Only create qp when it's not available
+	 * (i.e. avoid recreating qp during retry) */
+	if(!ctx->qp[connection_index]) {
+		rc = create_qp_main(ctx, user_param, connection_index);
+		if (rc) {
+			error_message = "Failed to create QP.";
+			goto error_2;
+		}
 	}
 
 	memset(&conn_param, 0, sizeof(conn_param));
 
-	if (user_param->verb == READ || user_param->verb == ATOMIC) {
-		/* Clamp responder depth based on initiator resources on the peer */
+	if (user_param->verb == READ || user_param->verb == ATOMIC || validation_is_async(user_param->data_validation)) {
 		conn_param.responder_resources =
 			(user_param->out_reads > event->param.conn.initiator_depth)
 			? event->param.conn.initiator_depth : user_param->out_reads;
 
-		/* Clamp initiator depth based on responder resources on the peer */
 		conn_param.initiator_depth =
 			(user_param->out_reads > event->param.conn.responder_resources)
 			? event->param.conn.responder_resources : user_param->out_reads;
@@ -2573,13 +2741,23 @@ error_1:
 int rdma_cm_connection_established_handler(struct pingpong_context *ctx,
 		struct perftest_parameters *user_param, struct rdma_cm_event *event)
 {
-	int rc = SUCCESS;
+	int i, rc = SUCCESS;
 	char *error_message;
 
 	rc = rdma_cm_establish_ud_connection(ctx, user_param, event);
 	if (rc) {
 		error_message = "Failed to establish UD connection for RDMA CM.";
 		goto error;
+	}
+
+	/* Only mark the cm node as connected when ESTABLISHED is reached.
+	 * Prevent semi-connected states from escaping the cleanup mechanism.
+	 */
+	for (i = 0; i < user_param->num_of_qps; i++) {
+		if (ctx->cma_master.nodes[i].cma_id == event->id) {
+			ctx->cma_master.nodes[i].connected = 1;
+			break;
+		}
 	}
 
 	if (user_param->machine == CLIENT) {
@@ -2611,8 +2789,13 @@ int rdma_cm_event_error_handler(struct pingpong_context *ctx,
 /******************************************************************************
 *
 ******************************************************************************/
-void rdma_cm_disconnect_handler(struct pingpong_context *ctx)
+void rdma_cm_disconnect_handler(struct pingpong_context *ctx,
+				struct rdma_cm_event *event)
 {
+	if(event->status != 0) {
+		fprintf(stderr, "RDMA CM disconnect event received with error status: %d\n", event->status);
+	}
+	fflush(stderr);
 	ctx->cma_master.disconnects_left--;
 }
 
@@ -2646,7 +2829,7 @@ int rdma_cm_events_dispatcher(struct pingpong_context *ctx,
 		rc = rdma_cm_event_error_handler(ctx, event);
 		break;
 	case RDMA_CM_EVENT_DISCONNECTED:
-		rdma_cm_disconnect_handler(ctx);
+		rdma_cm_disconnect_handler(ctx, event);
 		break;
 	case RDMA_CM_EVENT_DEVICE_REMOVAL:
 		/* Cleanup will occur after test completes. */
@@ -2819,19 +3002,24 @@ int _rdma_cm_client_connection(struct pingpong_context *ctx,
 	int i, rc;
 	char error_message[ERROR_MSG_SIZE] = "";
 
-	rc = rdma_cm_get_rdma_address(user_param, hints, &ctx->cma_master.rai);
-	if (rc) {
-		sprintf(error_message,
-			"Failed to get RDMA CM address - Error: %s.", gai_strerror(rc));
-		goto error;
+	if (!ctx->cma_master.rai) {
+		rc = rdma_cm_get_rdma_address(user_param, hints, &ctx->cma_master.rai);
+		if (rc) {
+			sprintf(error_message,
+				"Failed to get RDMA CM address - Error: %s.", gai_strerror(rc));
+			goto error;
+		}
 	}
 
 	for (i = 0; i < user_param->num_of_qps; i++) {
+		if (ctx->cma_master.nodes[i].connected) {
+			continue;
+		}
 		rc = rdma_resolve_addr(ctx->cma_master.nodes[i].cma_id,
 			ctx->cma_master.rai->ai_src_addr,
 			ctx->cma_master.rai->ai_dst_addr, 2000);
 		if (rc) {
-			sprintf(error_message, "Failed to resolve RDMA CM address.");
+			sprintf(error_message, "Failed to resolve RDMA CM address for cm node %d.", i);
 			rdma_cm_connect_error(ctx);
 			goto error;
 		}
@@ -2859,6 +3047,14 @@ int rdma_cm_client_connection(struct pingpong_context *ctx,
 	char error_message[ERROR_MSG_SIZE] = "";
 
 	for (i = 0; i < max_retries; i++) {
+		if (i > 0) {
+			rc = rdma_cm_allocate_nodes(ctx, user_param, hints, true);
+			if (rc) {
+				sprintf(error_message,
+					"Failed to reallocate RDMA CM nodes during retry.");
+				goto error;
+			}
+		}
 		rc = _rdma_cm_client_connection(ctx, user_param, hints);
 		if (!rc) {
 			return rc;
@@ -2877,6 +3073,100 @@ int rdma_cm_client_connection(struct pingpong_context *ctx,
 
 error:
 	return error_handler(error_message);
+}
+
+/******************************************************************************
+ * Convert a sockaddr (IPv4 or IPv6) to a 16-byte GID suitable for
+ * comparison against the device's GID table.  Returns 0 on success.
+ ******************************************************************************/
+static int sockaddr_to_gid(const struct sockaddr *addr, union ibv_gid *gid)
+{
+	memset(gid, 0, sizeof(*gid));
+
+	if (addr->sa_family == AF_INET) {
+		const struct sockaddr_in *s4 = (const struct sockaddr_in *)addr;
+		gid->raw[10] = 0xff;
+		gid->raw[11] = 0xff;
+		memcpy(&gid->raw[12], &s4->sin_addr, 4);
+		return 0;
+	}
+
+	if (addr->sa_family == AF_INET6) {
+		const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)addr;
+		memcpy(gid->raw, &s6->sin6_addr, 16);
+		return 0;
+	}
+
+	return -1;
+}
+
+/******************************************************************************
+ * Scan the GID table on the given device/port and return the index whose
+ * entry matches 'target'.  Returns the index (>= 0) or -1 if not found.
+ ******************************************************************************/
+static int find_gid_index(struct ibv_context *context, uint8_t port,
+			  const union ibv_gid *target)
+{
+	struct ibv_port_attr port_attr;
+	union ibv_gid entry;
+	int i;
+
+	if (ibv_query_port(context, port, &port_attr))
+		return -1;
+
+	for (i = 0; i < port_attr.gid_tbl_len; i++) {
+		if (ibv_query_gid(context, port, i, &entry))
+			continue;
+		if (!memcmp(entry.raw, target->raw, sizeof(entry.raw)))
+			return i;
+	}
+
+	return -1;
+}
+
+/******************************************************************************
+ * After rdma_cm connection is established, the actual device, port, and GID
+ * may differ from what the user requested via --ib-dev / -x.  Refresh
+ * user_param so that subsequent header prints reflect reality.
+ ******************************************************************************/
+static void update_rdma_cm_params(struct pingpong_context *ctx,
+				  struct perftest_parameters *user_param,
+				  struct perftest_comm *comm)
+{
+	struct rdma_cm_id *cm_id;
+	struct sockaddr *src_addr;
+	union ibv_gid src_gid;
+	int idx;
+
+	cm_id = ctx->cma_master.nodes[0].cma_id;
+	if (!cm_id || !cm_id->verbs)
+		return;
+
+	free(user_param->ib_devname);
+	user_param->ib_devname = strdup(ibv_get_device_name(cm_id->verbs->device));
+
+	/* Similarly, the physical port may differ from what the user assumed. */
+	user_param->ib_port = cm_id->port_num;
+
+	/* Find the GID index that matches the source address rdma_cm actually
+	 * used: convert the resolved local sockaddr to a GID, then look it up
+	 * in the device's GID table. */
+	src_addr = rdma_get_local_addr(cm_id);
+	if (!src_addr)
+		return;
+
+	if (sockaddr_to_gid(src_addr, &src_gid))
+		return;
+
+	idx = find_gid_index(ctx->context, user_param->ib_port, &src_gid);
+	if (idx >= 0) {
+		user_param->gid_index = idx;
+		user_param->use_gid_user = 1;
+		/* comm->rdma_params is a separate copy used by
+		 * ctx_print_pingpong_data() — keep it in sync. */
+		if (comm && comm->rdma_params)
+			comm->rdma_params->gid_index = idx;
+	}
 }
 
 /******************************************************************************
@@ -2899,10 +3189,10 @@ int create_rdma_cm_connection(struct pingpong_context *ctx,
 		goto error;
 	}
 
-	rc = rdma_cm_allocate_nodes(ctx, user_param, &hints);
+	rc = rdma_cm_allocate_nodes(ctx, user_param, &hints, false);
 	if (rc) {
 		error_message = "Failed to allocate RDMA CM nodes.";
-		goto destroy_event_channel;
+		goto destroy_rdma_id;
 	}
 
 	rc = ctx_hand_shake(comm, &my_dest[0], &rem_dest[0]);
@@ -2920,8 +3210,7 @@ int create_rdma_cm_connection(struct pingpong_context *ctx,
 
 	if (rc) {
 		error_message = "Failed to create RDMA CM connection.";
-		free(hints.ai_src_addr);
-		goto destroy_event_channel;
+		goto destroy_rdma_id;
 	}
 
 	rc = ctx_hand_shake(comm, &my_dest[0], &rem_dest[0]);
@@ -2933,19 +3222,30 @@ int create_rdma_cm_connection(struct pingpong_context *ctx,
 
 	free(hints.ai_src_addr);
 
+	update_rdma_cm_params(ctx, user_param, comm);
+
 	return rc;
 
 
 destroy_rdma_id:
 	if (user_param->machine == CLIENT) {
-		for (i = 0; i < user_param->num_of_qps; i++)
-			rdma_destroy_id(ctx->cma_master.nodes[i].cma_id);
+		for (i = 0; i < user_param->num_of_qps; i++) {
+			struct cma_node * cm_node = &ctx->cma_master.nodes[i];
+			if(cm_node && cm_node->cma_id)
+			{
+				rc = rdma_destroy_id(cm_node->cma_id);
+				if (rc) {
+					sprintf(error_message,
+						"Failed to destroy RDMA CM ID number %d.",
+						i);
+					goto error;
+				}
+				cm_node->cma_id = NULL;
+			}
+		}
 	}
-	free(ctx->cma_master.nodes);
 	free(hints.ai_src_addr);
-
-destroy_event_channel:
-	rdma_destroy_event_channel(ctx->cma_master.channel);
+	rdma_cm_destroy_master(ctx);
 
 error:
 	return error_handler(error_message);

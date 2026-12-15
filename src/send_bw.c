@@ -42,6 +42,7 @@
 #include "perftest_resources.h"
 #include "multicast_resources.h"
 #include "perftest_communication.h"
+#include "perftest_negotiation.h"
 
 /******************************************************************************
  *
@@ -52,15 +53,20 @@ static int set_mcast_group(struct pingpong_context *ctx,
 {
 	struct ibv_port_attr port_attr;
 
+	if (ibv_query_port(ctx->context,user_param->ib_port,&port_attr)) {
+		return FAILURE;
+	}
+
+	if (validate_gid_index(ctx, user_param->ib_port,
+			       user_param->gid_index, port_attr.gid_tbl_len)) {
+		return FAILURE;
+	}
+
 	if (ibv_query_gid(ctx->context,user_param->ib_port,user_param->gid_index,&mcg_params->port_gid)) {
 		return FAILURE;
 	}
 
 	if (ibv_query_pkey(ctx->context,user_param->ib_port,DEF_PKEY_IDX,&mcg_params->pkey)) {
-		return FAILURE;
-	}
-
-	if (ibv_query_port(ctx->context,user_param->ib_port,&port_attr)) {
 		return FAILURE;
 	}
 	//coverity[uninit_use]
@@ -202,6 +208,11 @@ int main(int argc, char *argv[])
 		goto return_error;
 	}
 
+	/* Set the affinity to the CPU cores or NUMA node */
+	if (set_process_affinity(ib_dev->ibdev_path, &user_param)) {
+		goto return_error;
+	}
+
 	/* Getting the relevant context from the device */
 	ctx.context = ctx_open_device(ib_dev, &user_param);
 	if (!ctx.context) {
@@ -268,6 +279,14 @@ int main(int argc, char *argv[])
 		goto free_mem;
 	}
 
+	/* Negotiate parameters. */
+	if (!user_param.connectionless){
+		if (negotiate_params(&ctx, &user_comm, &user_param)) {
+			fprintf(stderr, " Failed to negotiate parameters\n");
+			dealloc_ctx(&ctx, &user_param);
+			goto free_mem;
+		}
+	}
 	/* Create RDMA CM resources and connect through CM. */
 	if (user_param.work_rdma_cm == ON) {
 		rc = create_rdma_cm_connection(&ctx, &user_param, &user_comm,
@@ -361,6 +380,14 @@ int main(int argc, char *argv[])
 		}
 	}
 
+	if (user_param.machine == SERVER && validation_is_sync(user_param.data_validation)) {
+		ctx.data_validation_hint = (uint32_t)rem_dest->tail_markers_vaddr;
+		if (create_data_validation_reference_buffer(&ctx, &user_param)) {
+			fprintf(stderr,"Failed to allocate and initialize data validation buffer at server side\n");
+			goto destroy_context;
+		}
+	}
+
 	if (user_param.connection_type == DC)
 	{
 		/* Set up connection one more time to send qpn properly for DC */
@@ -427,13 +454,13 @@ int main(int argc, char *argv[])
 			if (user_param.machine == SERVER || user_param.duplex) {
 				if (ctx_set_recv_wqes(&ctx,&user_param)) {
 					fprintf(stderr," Failed to post receive recv_wqes\n");
-					goto free_mem;
+					goto destroy_context;
 				}
 			}
 
 			if (ctx_hand_shake(&user_comm,&my_dest[0],&rem_dest[0])) {
 				fprintf(stderr,"Failed to exchange data between server and clients\n");
-				goto free_mem;
+				goto destroy_context;
 			}
 
 			if (ctx.send_rcredit) {
@@ -445,19 +472,19 @@ int main(int argc, char *argv[])
 			if (user_param.duplex) {
 				if(run_iter_bi(&ctx,&user_param)){
 					error = 17;
-					goto free_mem;
+					goto destroy_context;
 				}
 
 			} else if (user_param.machine == CLIENT) {
 				if(run_iter_bw(&ctx,&user_param)) {
 					error = 17;
-					goto free_mem;
+					goto destroy_context;
 				}
 
 			} else	{
 				if(run_iter_bw_server(&ctx,&user_param)) {
 					error = 17;
-					goto free_mem;
+					goto destroy_context;
 				}
 			}
 
@@ -470,7 +497,7 @@ int main(int argc, char *argv[])
 
 			if (ctx_hand_shake(&user_comm,&my_dest[0],&rem_dest[0])) {
 				fprintf(stderr,"Failed to exchange data between server and clients\n");
-				goto free_mem;
+				goto destroy_context;
 			}
 
 			/* Check if last iteration ended well in UC/UD */
@@ -486,31 +513,31 @@ int main(int argc, char *argv[])
 		if (user_param.machine == SERVER || user_param.duplex) {
 			if (ctx_set_recv_wqes(&ctx,&user_param)) {
 				fprintf(stderr," Failed to post receive recv_wqes\n");
-				goto free_mem;
+				goto destroy_context;
 			}
 		}
 
 		if (ctx_hand_shake(&user_comm,&my_dest[0],&rem_dest[0])) {
 			fprintf(stderr,"Failed to exchange data between server and clients\n");
-			goto free_mem;
+			goto destroy_context;
 		}
 
 		if (user_param.duplex) {
 
 			if(run_iter_bi(&ctx,&user_param)){
 				error = 17;
-				goto free_mem;
+				goto destroy_context;
 			}
 		} else if (user_param.machine == CLIENT) {
 
 			if(run_iter_bw(&ctx,&user_param)) {
 				error = 17;
-				goto free_mem;
+				goto destroy_context;
 			}
 
 		} else if(run_iter_bw_server(&ctx,&user_param)) {
 			error = 17;
-			goto free_mem;
+			goto destroy_context;
 		}
 
 		print_report_bw(&user_param,&my_bw_rep);
@@ -543,27 +570,27 @@ int main(int argc, char *argv[])
 		else if (user_param.machine == SERVER) {
 			if (ctx_set_recv_wqes(&ctx,&user_param)) {
 				fprintf(stderr," Failed to post receive recv_wqes\n");
-				goto free_mem;
+				goto destroy_context;
 			}
 		}
 
 		if (!user_param.connectionless){
 			if (ctx_hand_shake(&user_comm,&my_dest[0],&rem_dest[0])) {
 				fprintf(stderr,"Failed to exchange data between server and clients\n");
-				goto free_mem;
+				goto destroy_context;
 			}
 		}
 
 		if (user_param.machine == CLIENT) {
 			if(run_iter_bw_infinitely(&ctx,&user_param)) {
 				fprintf(stderr," Error occurred while running infinitely! aborting ...\n");
-				goto free_mem;
+				goto destroy_context;
 			}
 
 		} else if (user_param.machine == SERVER) {
 			if(run_iter_bw_infinitely_server(&ctx,&user_param)) {
 				fprintf(stderr," Error occurred while running infinitely on server! aborting ...\n");
-				goto free_mem;
+				goto destroy_context;
 			}
 		}
 	}
